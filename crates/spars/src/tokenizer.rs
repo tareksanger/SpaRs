@@ -8,14 +8,14 @@ pub(crate) struct Tokenizer {
     infix: Regex,
     url: std::sync::Arc<Regex>,
     rules: HashMap<String, Vec<Exception>>,
-    matcher_patterns: HashMap<String, Vec<Vec<String>>>,
+    pub(crate) matcher_patterns: HashMap<String, Vec<Vec<String>>>,
 }
 impl Tokenizer {
     /// The compiled URL pattern, shared with the model's lexicon for `LIKE_URL`.
     pub(crate) fn url(&self) -> std::sync::Arc<Regex> {
         std::sync::Arc::clone(&self.url)
     }
-    pub fn new(v: &TokenizerConfig) -> Result<Self> {
+    pub fn new(v: &mut TokenizerConfig) -> Result<Self> {
         if v.token_match.is_some() {
             return Err(crate::Error::Unsupported("token_match".into()));
         }
@@ -36,6 +36,19 @@ impl Tokenizer {
             url: std::sync::Arc::new(Regex::new(&v.url)?),
             rules,
         };
+        if let Some(patterns) = v.matcher_patterns.take() {
+            if patterns
+                .values()
+                .flatten()
+                .any(|pattern| pattern.is_empty())
+            {
+                return Err(crate::Error::Model(
+                    "empty tokenizer matcher pattern".into(),
+                ));
+            }
+            tokenizer.matcher_patterns = patterns;
+            return Ok(tokenizer);
+        }
         // spaCy builds phrase patterns with exception handling disabled.
         // Matching the same text with different token boundaries is insufficient.
         for word in tokenizer.rules.keys() {
@@ -275,3 +288,5 @@ impl Tokenizer {
         }
     }
 }
+#[cfg(test)]
+mod tests;

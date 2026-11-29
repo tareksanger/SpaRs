@@ -7,11 +7,62 @@ pub(crate) struct Tensor {
     pub shape: Vec<usize>,
     pub data: Vec<f32>,
 }
+impl Tensor {
+    fn admit(format_version: u32, name: &str, shape: Vec<usize>, data: Vec<f32>) -> Result<Self> {
+        let empty_vectors = format_version == 2 && name == "vectors" && shape == [0, 0];
+        let len = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        if (shape.contains(&0) && !empty_vectors) || len != Some(data.len()) {
+            return Err(Error::Model(format!("invalid shape/dtype for {name}")));
+        }
+        if data.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Model(format!("nonfinite {name}")));
+        }
+        Ok(Self { shape, data })
+    }
+}
+pub(crate) struct VectorKeys {
+    keys: Vec<u64>,
+    pub(crate) rows: Vec<u32>,
+}
+impl VectorKeys {
+    fn new(keys: Vec<u64>, rows: Vec<u32>) -> Result<Self> {
+        if keys.len() != rows.len() {
+            return Err(Error::Model("vector keys and rows differ in length".into()));
+        }
+        if keys.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Model(
+                "vector keys must be strictly increasing".into(),
+            ));
+        }
+        Ok(Self { keys, rows })
+    }
+    fn from_map(map: HashMap<u64, usize>) -> Result<Self> {
+        let mut pairs = map
+            .into_iter()
+            .map(|(key, row)| {
+                u32::try_from(row)
+                    .map(|row| (key, row))
+                    .map_err(|_| Error::Model("vector row out of bounds".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        pairs.sort_unstable();
+        Self::new(
+            pairs.iter().map(|p| p.0).collect(),
+            pairs.iter().map(|p| p.1).collect(),
+        )
+    }
+    fn get(&self, key: u64) -> Option<usize> {
+        self.keys
+            .binary_search(&key)
+            .ok()
+            .map(|i| self.rows[i] as usize)
+    }
+}
 pub struct Model {
     pub(crate) config: Manifest,
     pub(crate) tensors: HashMap<String, Tensor>,
     pub(crate) tokenizer: Tokenizer,
-    pub(crate) vector_keys: HashMap<u64, usize>,
+    pub(crate) vector_keys: VectorKeys,
     pub(crate) norms: HashMap<u64, String>,
     pub(crate) lexicon: crate::Lexicon,
     pub(crate) symbols: HashMap<String, u64>,
@@ -34,7 +85,11 @@ impl Model {
     }
     pub(crate) fn load_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let config: Manifest = serde_json::from_slice(&std::fs::read(path.join("manifest.json"))?)?;
+        let config = Self::manifest(&std::fs::read(path.join("manifest.json"))?)?;
+        Self::load_weights(config, std::fs::read(path.join("weights.safetensors"))?)
+    }
+    fn manifest(manifest: &[u8]) -> Result<Manifest> {
+        let config: Manifest = serde_json::from_slice(manifest)?;
         match config.format_version {
             1 if config.model == "en_core_web_md"
                 && config.model_version == "3.8.0"
@@ -61,7 +116,33 @@ impl Model {
             _ => return Err(Error::Unsupported("format_version".into())),
         }
         crate::validation::resources(&config)?;
-        let bytes = std::fs::read(path.join("weights.safetensors"))?;
+        Ok(config)
+    }
+    pub fn load_parts(
+        manifest: &[u8],
+        mut parts: HashMap<String, Vec<f32>>,
+        keys: Vec<u64>,
+        rows: Vec<u32>,
+    ) -> Result<Self> {
+        let mut config = Self::manifest(manifest)?;
+        config.vector_keys = HashMap::new();
+        let mut tensors = HashMap::new();
+        for (name, spec) in &config.tensors {
+            let data = parts
+                .remove(name)
+                .ok_or_else(|| Error::Model(format!("missing tensor {name}")))?;
+            if spec.dtype != Dtype::F32 {
+                return Err(Error::Model(format!("invalid shape/dtype for {name}")));
+            }
+            let tensor = Tensor::admit(config.format_version, name, spec.shape.clone(), data)?;
+            tensors.insert(name.clone(), tensor);
+        }
+        Self::assemble(config, tensors, VectorKeys::new(keys, rows)?)
+    }
+    pub fn load_bytes(manifest: &[u8], bytes: Vec<u8>) -> Result<Self> {
+        Self::load_weights(Self::manifest(manifest)?, bytes)
+    }
+    fn load_weights(mut config: Manifest, bytes: Vec<u8>) -> Result<Self> {
         if Sha256::digest(&bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -80,8 +161,6 @@ impl Model {
             if spec.dtype != Dtype::F32
                 || t.dtype() != safetensors::Dtype::F32
                 || shape != t.shape()
-                || (shape.contains(&0)
-                    && !(config.format_version == 2 && name == "vectors" && shape == [0, 0]))
             {
                 return Err(Error::Model(format!("invalid shape/dtype for {name}")));
             }
@@ -90,15 +169,20 @@ impl Model {
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect();
-            if data.iter().any(|v| !v.is_finite()) {
-                return Err(Error::Model(format!("nonfinite {name}")));
-            }
-            tensors.insert(name.clone(), Tensor { shape, data });
+            let tensor = Tensor::admit(config.format_version, name, shape, data)?;
+            tensors.insert(name.clone(), tensor);
         }
         drop(st);
         drop(bytes);
-        let tokenizer = Tokenizer::new(&config.tokenizer)?;
-        let vector_keys = config.vector_keys.clone();
+        let vector_keys = VectorKeys::from_map(std::mem::take(&mut config.vector_keys))?;
+        Self::assemble(config, tensors, vector_keys)
+    }
+    fn assemble(
+        mut config: Manifest,
+        tensors: HashMap<String, Tensor>,
+        vector_keys: VectorKeys,
+    ) -> Result<Self> {
+        let tokenizer = Tokenizer::new(&mut config.tokenizer)?;
         let norms = config.norms.clone();
         let symbols = config.symbols.clone();
         let lexicon = crate::Lexicon::new(std::sync::Arc::clone(&config.lexical), tokenizer.url())?;
@@ -133,8 +217,11 @@ impl Model {
             .cloned()
             .unwrap_or_else(|| self.lower(s))
     }
+    pub fn tokenizer_matcher_patterns(&self) -> &HashMap<String, Vec<Vec<String>>> {
+        &self.tokenizer.matcher_patterns
+    }
     pub fn vector(&self, word: &str) -> Option<&[f32]> {
-        let row = *self.vector_keys.get(&self.string_id(word))?;
+        let row = self.vector_keys.get(self.string_id(word))?;
         let t = &self.tensors["vectors"];
         let d = t.shape[1];
         Some(&t.data[row * d..(row + 1) * d])
@@ -244,3 +331,5 @@ impl Model {
         }
     }
 }
+#[cfg(test)]
+mod tests;
