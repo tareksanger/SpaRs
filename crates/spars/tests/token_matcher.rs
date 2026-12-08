@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use spars::{
-    Doc, Greedy, Span, Token, TokenMatch, TokenMatchOptions, TokenMatcher, TokenPattern,
-    TokenRuleOptions,
+    ByteOffset, CodePointOffset, Doc, Greedy, PatternItemIndex, Span, Token, TokenIndex,
+    TokenMatch, TokenMatchOptions, TokenMatcher, TokenPattern, TokenRuleOptions,
 };
 use std::collections::BTreeMap;
 mod support;
@@ -711,6 +711,80 @@ fn official_alignment_cases_without_alignments_return_the_same_matches() {
             &without,
         );
     }
+}
+#[test]
+fn alignments_stay_exact_on_documents_long_enough_to_reclaim_path_records() {
+    // 30,000 filler words, `first`, 9,998 more, `last`. Rule `D` records a run at every `w0` and
+    // drops it a token later, so records die before and after rule `R` records its own; and at
+    // every token after `first`, `R`'s path leaving the `*` for the single `{}` records a run
+    // that dies a token later. The search frees records many times, moving `R`'s surviving
+    // records, before the match at the end reads them.
+    let (before, middle) = (30_000, 9_998);
+    let filler = |i: usize| format!("w{}", i % 7);
+    let mut words: Vec<String> = (0..before).map(filler).collect();
+    words.push("first".to_owned());
+    words.extend((0..middle).map(filler));
+    words.push("last".to_owned());
+    let mut tokens = Vec::with_capacity(words.len());
+    let (mut byte, mut code_point) = (0, 0);
+    for (index, word) in words.iter().enumerate() {
+        let mut token = Token::new(
+            ByteOffset(byte),
+            ByteOffset(byte + word.len()),
+            CodePointOffset(code_point),
+            word.clone(),
+        );
+        token.whitespace = index + 1 < words.len();
+        tokens.push(token);
+        byte += word.len() + 1;
+        code_point += word.chars().count() + 1;
+    }
+    let text = words.join(" ");
+    let doc = Doc::from_json(
+        &serde_json::to_string(&Snapshot {
+            format_version: 1,
+            document: Storage {
+                text: &text,
+                tokens: &tokens,
+                sentences: &[],
+                entities: Vec::new(),
+                noun_chunks: &[],
+            },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let pattern: TokenPattern = serde_json::from_value(serde_json::json!({"tokens": [
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "first"}}], "repetition": {"kind": "once"}},
+        {"constraints": [], "repetition": {"kind": "zero_or_more"}},
+        {"constraints": [], "repetition": {"kind": "once"}},
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "last"}}], "repetition": {"kind": "once"}}
+    ]}))
+    .unwrap();
+    let dying: TokenPattern = serde_json::from_value(serde_json::json!({"tokens": [
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "w0"}}], "repetition": {"kind": "once"}},
+        {"constraints": [], "repetition": {"kind": "once"}},
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "absent"}}], "repetition": {"kind": "once"}}
+    ]}))
+    .unwrap();
+    let mut matcher = TokenMatcher::new();
+    matcher.add("D", vec![dying]).unwrap();
+    matcher.add("R", vec![pattern]).unwrap();
+    let mut options = TokenMatchOptions::default();
+    options.alignments = true;
+
+    // `D` never matches. Only one `R` path reaches `last`: the `{}` takes the token before it and the `*` every
+    // token between `first` and that one.
+    let mut expected = vec![PatternItemIndex(0)];
+    expected.extend(std::iter::repeat_n(PatternItemIndex(1), middle - 1));
+    expected.extend([PatternItemIndex(2), PatternItemIndex(3)]);
+    let found = matcher.find_matches_with(&doc, options).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].start, found[0].end),
+        (TokenIndex(before), TokenIndex(words.len()))
+    );
+    assert_eq!(found[0].alignments.as_deref(), Some(expected.as_slice()));
 }
 fn alignment_fixture() -> Fixture {
     let fixture: Fixture = serde_json::from_slice(

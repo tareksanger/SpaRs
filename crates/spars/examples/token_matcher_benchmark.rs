@@ -8,7 +8,10 @@
 //! `indexed` (every pattern starts with an exact `Text` or `Lower` value), `mixed` (half of the
 //! patterns start with an exact value), `unindexed` (no pattern starts with an exact value) or
 //! `branching` (nine optional items before a final one, which take the native search's
-//! per-token suffix cache). `SEARCH` is `plain` (the default, `find_matches`) or `alignments`
+//! per-token suffix cache), `any-star` (`[{} *, absent word]`) or `any-star-one`
+//! (`[{} *, {}, absent word]`). The last two never match but keep a search path alive from every
+//! token to the end of the document, so their time grows with the square of TOKENS; they
+//! measure how much an alignment search holds for paths that are still live or already dead. `SEARCH` is `plain` (the default, `find_matches`) or `alignments`
 //! (`find_matches_with` with `TokenMatchOptions::alignments`).
 //! Matching reports the median, minimum and maximum of `REPEATS` calls after one warmup call;
 //! removal deletes every tenth rule.
@@ -39,6 +42,8 @@ enum Mix {
     Mixed,
     Unindexed,
     Branching,
+    AnyStar,
+    AnyStarOne,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -185,6 +190,19 @@ fn branching(i: usize) -> TokenPattern {
     TokenPattern { tokens }
 }
 
+// Any number of any tokens, then `between` single any-token items, then a word no document
+// contains.
+fn any_star(i: usize, between: usize) -> TokenPattern {
+    let any = |repetition| TokenPatternItem {
+        constraints: Vec::new(),
+        repetition,
+    };
+    let mut tokens = vec![any(Repetition::ZeroOrMore)];
+    tokens.extend((0..between).map(|_| any(Repetition::Once)));
+    tokens.push(equals(TokenAttribute::Text, format!("absent{i}")));
+    TokenPattern { tokens }
+}
+
 // The middle sample, or the mean of the two middle samples for an even count.
 fn median(samples: &mut [f64]) -> f64 {
     samples.sort_by(f64::total_cmp);
@@ -247,7 +265,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mixed" => Mix::Mixed,
         "unindexed" => Mix::Unindexed,
         "branching" => Mix::Branching,
-        _ => return Err("MIX must be indexed, mixed, unindexed or branching".into()),
+        "any-star" => Mix::AnyStar,
+        "any-star-one" => Mix::AnyStarOne,
+        _ => {
+            return Err(
+                "MIX must be indexed, mixed, unindexed, branching, any-star or any-star-one".into(),
+            )
+        }
     };
     if repeats == 0 {
         return Err("REPEATS must be positive".into());
@@ -260,6 +284,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Mix::Indexed => indexed(i),
             Mix::Unindexed => unindexed(i),
             Mix::Branching => branching(i),
+            Mix::AnyStar => any_star(i, 0),
+            Mix::AnyStarOne => any_star(i, 1),
             Mix::Mixed if i % 2 == 0 => indexed(i / 2),
             Mix::Mixed => unindexed(i / 2),
         })

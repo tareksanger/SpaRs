@@ -67,6 +67,9 @@ trait Paths: Default {
     fn consume(&mut self, path: Self::Path, item: usize) -> Self::Path;
     /// The items of the first `length` tokens of `path`, or `None` when nothing is recorded.
     fn alignments(&self, path: Self::Path, length: usize) -> Option<Vec<PatternItemIndex>>;
+    /// Frees what no path in `live` can reach and rewrites `live` to match. Called between
+    /// tokens, when the carried states hold every path that can still emit a match.
+    fn reclaim(&mut self, live: &mut [(State, Self::Path)]);
 }
 
 /// Records nothing; the search without alignments.
@@ -79,42 +82,141 @@ impl Paths for NoPaths {
     fn alignments(&self, _path: (), _length: usize) -> Option<Vec<PatternItemIndex>> {
         None
     }
+    fn reclaim(&mut self, _live: &mut [(State, ())]) {}
 }
 
-/// Every consumed token of every path, as a tree: each step names its item and the step
-/// before it, so a branch shares the steps it was copied from.
+/// Every path's consumed tokens as runs: consecutive tokens matched by the same pattern item.
+/// A path carries its open run and links to its closed runs, which branches share. Items never
+/// decrease along a path, so a path closes at most one run per pattern item, and a `*` item
+/// matching many tokens costs one run rather than one record per token.
 #[derive(Default)]
 struct PathArena {
-    steps: Vec<Step>,
+    runs: Vec<Run>,
+    /// `runs` length at which [`Paths::reclaim`] next compacts.
+    next_reclaim: usize,
+    /// Per run during a reclaim pass: [`NO_RUN`] when unreachable, otherwise its new index.
+    remap: Vec<usize>,
 }
-struct Step {
+
+/// Marks a path with no closed run.
+const NO_RUN: usize = usize::MAX;
+
+/// The fewest runs worth a reclaim pass. Unit tests reclaim at every opportunity, so the
+/// randomized comparisons exercise compaction on small documents.
+const MIN_RECLAIM: usize = if cfg!(test) { 1 } else { 4096 };
+
+#[derive(Clone, Copy)]
+struct Run {
     item: usize,
-    previous: Option<usize>,
+    /// Tokens in the run; at least 1.
+    count: usize,
+    /// The run before this one on the path: an earlier index, or [`NO_RUN`].
+    previous: usize,
 }
+
+#[derive(Clone, Copy)]
+struct RunPath {
+    /// The path's last closed run, or [`NO_RUN`].
+    closed: usize,
+    /// The open run's item; meaningless while `count` is 0.
+    item: usize,
+    /// Tokens in the open run; 0 before the path's first token.
+    count: usize,
+}
+
 impl Paths for PathArena {
-    /// The index of the path's last step in `steps`; `None` before the first token.
-    type Path = Option<usize>;
-    fn root(&self) -> Option<usize> {
-        None
-    }
-    fn consume(&mut self, path: Option<usize>, item: usize) -> Option<usize> {
-        self.steps.push(Step {
-            item,
-            previous: path,
-        });
-        Some(self.steps.len() - 1)
-    }
-    fn alignments(&self, path: Option<usize>, length: usize) -> Option<Vec<PatternItemIndex>> {
-        let mut items = Vec::with_capacity(length);
-        let mut step = path;
-        while let Some(index) = step {
-            items.push(PatternItemIndex(self.steps[index].item));
-            step = self.steps[index].previous;
+    type Path = RunPath;
+    fn root(&self) -> RunPath {
+        RunPath {
+            closed: NO_RUN,
+            item: 0,
+            count: 0,
         }
-        // A match covers exactly the tokens its path consumed.
-        debug_assert_eq!(items.len(), length);
-        items.reverse();
+    }
+    fn consume(&mut self, path: RunPath, item: usize) -> RunPath {
+        if path.count > 0 && path.item == item {
+            return RunPath {
+                count: path.count + 1,
+                ..path
+            };
+        }
+        let closed = if path.count == 0 {
+            path.closed
+        } else {
+            self.runs.push(Run {
+                item: path.item,
+                count: path.count,
+                previous: path.closed,
+            });
+            self.runs.len() - 1
+        };
+        RunPath {
+            closed,
+            item,
+            count: 1,
+        }
+    }
+    fn alignments(&self, path: RunPath, length: usize) -> Option<Vec<PatternItemIndex>> {
+        let mut items = vec![PatternItemIndex(0); length];
+        let mut end = length;
+        let (mut item, mut count, mut previous) = (path.item, path.count, path.closed);
+        loop {
+            // A match covers exactly the tokens its path consumed.
+            debug_assert!(count <= end);
+            items[end - count..end].fill(PatternItemIndex(item));
+            end -= count;
+            if previous == NO_RUN {
+                break;
+            }
+            Run {
+                item,
+                count,
+                previous,
+            } = self.runs[previous];
+        }
+        debug_assert_eq!(end, 0);
         Some(items)
+    }
+    fn reclaim(&mut self, live: &mut [(State, RunPath)]) {
+        if self.runs.len() < self.next_reclaim.max(MIN_RECLAIM) {
+            return;
+        }
+        // Mark the runs each live path reaches, stopping where another path already marked.
+        self.remap.clear();
+        self.remap.resize(self.runs.len(), NO_RUN);
+        for (_, path) in live.iter() {
+            let mut run = path.closed;
+            while run != NO_RUN && self.remap[run] == NO_RUN {
+                self.remap[run] = 0;
+                run = self.runs[run].previous;
+            }
+        }
+        // Keep marked runs in order. `previous` is an earlier index, so it is already remapped.
+        let mut kept = 0;
+        for index in 0..self.runs.len() {
+            if self.remap[index] == NO_RUN {
+                continue;
+            }
+            let run = self.runs[index];
+            let previous = match run.previous {
+                NO_RUN => NO_RUN,
+                previous => self.remap[previous],
+            };
+            self.runs[kept] = Run { previous, ..run };
+            self.remap[index] = kept;
+            kept += 1;
+        }
+        self.runs.truncate(kept);
+        for (_, path) in live.iter_mut() {
+            if path.closed != NO_RUN {
+                path.closed = self.remap[path.closed];
+            }
+        }
+        // A pass walks every live path and surviving run. Waiting for four times that many runs
+        // keeps its cost to about 1% while thousands of `*` paths stay live (measured on
+        // `[{} *, {}, absent]` over 8,000 tokens); reclaiming at twice the surviving runs alone
+        // cost 10% there.
+        self.next_reclaim = (kept + live.len()) * 4;
     }
 }
 
@@ -282,6 +384,7 @@ fn run<const CACHE_SUFFIXES: bool, P: Paths>(
                 states.push((state, path));
             }
         }
+        paths.reclaim(&mut states);
     }
     for (state, path) in states {
         if patterns[state.pattern].nodes[state.node..]
