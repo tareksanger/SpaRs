@@ -299,6 +299,17 @@ export interface TokenRuleOptions {
   /** spaCy's \`greedy\`. Omitted, \`undefined\` or \`null\` (the default) reports every match of the rule, overlapping ones included. Any other well-formed string throws \`SPARS_INVALID_PATTERN\`, and a string with an unpaired surrogate throws \`SPARS_INVALID_TEXT\`; a value that is not a string throws \`InvalidArg\`. */
   greedy?: Greedy | null
 }
+/**
+ * Options for one \`TokenMatcher.findMatches\` call, in place of the keyword arguments of spaCy's \`Matcher.__call__\`. \`alignments\` is the only option: any other property throws \`InvalidArg\`.
+ */
+export interface TokenMatchOptions {
+  /** spaCy's \`with_alignments\`. \`true\` adds \`alignments\` to every match; omitted, \`undefined\`, \`null\` or \`false\` (the default) leaves it out. A value that is not a boolean throws \`InvalidArg\`. */
+  alignments?: boolean | null
+}
+/** A match from \`findMatches(doc, { alignments: true })\`, whose \`alignments\` is always present. */
+export type AlignedTokenMatch = TokenMatch & { alignments: Array<import('./units.js').PatternItemIndex> }
+/** What \`TokenMatcher.findMatches\` returns for its \`options\`: \`AlignedTokenMatch\` when \`alignments\` is \`true\`, otherwise \`TokenMatch\`, whose \`alignments\` may be absent. */
+export type TokenMatchFor<Options extends TokenMatchOptions | undefined | null> = Options extends { alignments: true } ? AlignedTokenMatch : TokenMatch
 `;
 
 export function addTokenMatcherTypes(source: string): string {
