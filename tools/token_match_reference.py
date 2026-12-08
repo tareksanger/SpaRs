@@ -472,8 +472,159 @@ def generate_greedy(nlp: Language) -> Fixture:
     return Fixture(Versions(spacy.__version__, thinc.__version__), 'en_core_web_md 3.8.0', hashlib.sha256(source.read_bytes()).hexdigest(), cases)
 
 
+@dataclass(frozen=True)
+class AlignedMatch(Match):
+    """`alignments[i]` is the index, in the rule's pattern as written, of the item that consumed
+    token `start + i`: spaCy's `Matcher(doc, with_alignments=True)`."""
+    alignments: list[int]
+
+
+@dataclass(frozen=True)
+class AlignmentCase(Case):
+    """`expected` holds `AlignedMatch` values: spaCy's result of the registrations in `rules`
+    with `with_alignments=True`. The same call without alignments returns the same matches in
+    the same order; the generator checks this."""
+
+
+# The cases of spaCy's `test_matcher_with_alignments_non_greedy` and
+# `test_matcher_with_alignments_greedy_longest` (spacy/tests/matcher/test_matcher_logic.py):
+# the document's words are the characters of the first string, the pattern is written in that
+# test's notation, and the last value is the test's expectation. The non-greedy test accepts a
+# match when its alignments are any of the listed ones; the greedy test checks the first match.
+UPSTREAM_NON_GREEDY_ALIGNMENTS: list[tuple[str, str, list[list[int]]]] = [
+    ('aaab', 'a* b', [[0, 1], [0, 0, 1], [0, 0, 0, 1], [1]]),
+    ('baab', 'b a* b', [[0, 1, 1, 2]]),
+    ('aaab', 'a a a b', [[0, 1, 2, 3]]),
+    ('aaab', 'a+ b', [[0, 1], [0, 0, 1], [0, 0, 0, 1]]),
+    ('aaba', 'a+ b a+', [[0, 1, 2], [0, 0, 1, 2]]),
+    ('aabaa', 'a+ b a+', [[0, 1, 2], [0, 0, 1, 2], [0, 0, 1, 2, 2], [0, 1, 2, 2]]),
+    ('aaba', 'a+ b a*', [[0, 1], [0, 0, 1], [0, 0, 1, 2], [0, 1, 2]]),
+    ('aaaa', 'a*', [[0], [0, 0], [0, 0, 0], [0, 0, 0, 0]]),
+    ('baab', 'b a* b b*', [[0, 1, 1, 2]]),
+    ('aabb', 'a* b* a*', [[1], [2], [2, 2], [0, 1], [0, 0, 1], [0, 0, 1, 1], [0, 1, 1], [1, 1]]),
+    ('aaab', 'a+ a+ a b', [[0, 1, 2, 3]]),
+    ('aaab', 'a+ a+ a+ b', [[0, 1, 2, 3]]),
+    ('aaab', 'a+ a a b', [[0, 1, 2, 3]]),
+    ('aaab', 'a+ a a', [[0, 1, 2]]),
+    ('aaab', 'a+ a a?', [[0, 1], [0, 1, 2]]),
+    ('aaaa', 'a a a a a?', [[0, 1, 2, 3]]),
+    ('aaab', 'a+ a b', [[0, 1, 2], [0, 0, 1, 2]]),
+    ('aaab', 'a+ a+ b', [[0, 1, 2], [0, 0, 1, 2]]),
+    ('aaab', 'a{2,} b', [[0, 0, 1], [0, 0, 0, 1]]),
+    ('aaab', 'a{3} b', [[0, 0, 0, 1]]),
+    ('aaab', 'a{2} b', [[0, 0, 1]]),
+    ('aaab', 'a{2,3} b', [[0, 0, 1], [0, 0, 0, 1]]),
+]
+UPSTREAM_GREEDY_LONGEST_ALIGNMENTS: list[tuple[str, str, list[int]]] = [
+    ('aaab', 'a* b', [0, 0, 0, 1]),
+    ('baab', 'b a* b', [0, 1, 1, 2]),
+    ('aaab', 'a a a b', [0, 1, 2, 3]),
+    ('aaab', 'a+ b', [0, 0, 0, 1]),
+    ('aaba', 'a+ b a+', [0, 0, 1, 2]),
+    ('aabaa', 'a+ b a+', [0, 0, 1, 2, 2]),
+    ('aaba', 'a+ b a*', [0, 0, 1, 2]),
+    ('aaaa', 'a*', [0, 0, 0, 0]),
+    ('baab', 'b a* b b*', [0, 1, 1, 2]),
+    ('aabb', 'a* b* a*', [0, 0, 1, 1]),
+    ('aaab', 'a+ a+ a b', [0, 1, 2, 3]),
+    ('aaab', 'a+ a+ a+ b', [0, 1, 2, 3]),
+    ('aaab', 'a+ a a b', [0, 1, 2, 3]),
+    ('aaab', 'a+ a a', [0, 1, 2]),
+    ('aaab', 'a+ a a?', [0, 1, 2]),
+    ('aaaa', 'a a a a a?', [0, 1, 2, 3]),
+    ('aaab', 'a+ a b', [0, 0, 1, 2]),
+    ('aaab', 'a+ a+ b', [0, 0, 1, 2]),
+    ('aaab', 'a{2,} b', [0, 0, 0, 1]),
+    ('aaab', 'a{,3} b', [0, 0, 0, 1]),
+    ('aaab', 'a{2} b', [0, 0, 1]),
+    ('aaab', 'a{2,3} b', [0, 0, 0, 1]),
+]
+# Documents for the long optional patterns of `branching_rules`, where the native search merges
+# paths through a per-token cache as well as by state.
+ALIGNMENT_BRANCHING_WORDS: list[list[str]] = [['a'] * 8, ['a', 'a', 'b', 'a', 'a', 'a'], ['a'] * 17 + ['missing']]
+ALIGNMENT_PIPELINE_TEXTS: list[tuple[str, str]] = [('ordinary', 'Alice saw Bob and Carol.'), ('unicode', 'Zoë sees 👩🏽‍💻 today.'), ('empty', '')]
+
+
+def upstream_pattern(notation: str) -> Pattern:
+    """A pattern in the notation of spaCy's alignment tests: each space-separated part is a
+    one-character `ORTH` value followed by nothing, `+`, `*`, `?` or a `{min,max}` range."""
+    items: list[Item] = []
+    for part in notation.split():
+        text, operator = part[0], part[1:]
+        match operator:
+            case '':
+                items.append(word(text))
+            case '+':
+                items.append(word(text, Repetition('one_or_more')))
+            case '*':
+                items.append(word(text, Repetition('zero_or_more')))
+            case '?':
+                items.append(word(text, Repetition('optional')))
+            case _ if operator.startswith('{') and operator.endswith('}'):
+                low, comma, high = operator[1:-1].partition(',')
+                minimum = int(low) if low else 0
+                maximum = (int(high) if high else None) if comma else minimum
+                items.append(word(text, Range(minimum, maximum)))
+            case _:
+                raise ValueError(f'Unknown operator in {part!r}')
+    return Pattern(items)
+
+
+def unfiltered(registrations: list[Rule]) -> list[GreedyRule]:
+    return [GreedyRule(rule.name, rule.patterns, None) for rule in registrations]
+
+
+def aligned_case(nlp: Language, case_id: str, text: str, doc: Doc, registrations: list[GreedyRule]) -> AlignmentCase:
+    matcher = Matcher(nlp.vocab, validate=True)
+    for rule in registrations:
+        matcher.add(rule.name, [official(pattern) for pattern in rule.patterns], greedy=rule.greedy)
+    expected: list[Match] = []
+    for key, start, end, alignments in matcher(doc, with_alignments=True):
+        if len(alignments) != end - start:
+            raise ValueError(f'{case_id}: spaCy returned {len(alignments)} alignments for {end - start} tokens')
+        expected.append(AlignedMatch(nlp.vocab.strings[key], start, end, list(alignments)))
+    plain = named(nlp, matcher(doc))
+    if plain != [Match(found.rule, found.start, found.end) for found in expected]:
+        raise ValueError(f'{case_id}: spaCy returns different matches with and without alignments')
+    rules: list[Rule] = [*registrations]
+    return AlignmentCase(case_id, text, token_records(doc, text), span_records(doc.sents), [], [], rules, expected)
+
+
+def generate_alignments(nlp: Language) -> Fixture:
+    require_pinned_unicode()
+    cases: list[Case] = []
+    for index, (characters, notation, _) in enumerate(UPSTREAM_NON_GREEDY_ALIGNMENTS):
+        words = list(characters)
+        cases.append(aligned_case(nlp, f'upstream-non-greedy-{index}', ' '.join(words), noun_document(nlp, words),
+                                  [GreedyRule('PATTERN', [upstream_pattern(notation)], None)]))
+    for index, (characters, notation, _) in enumerate(UPSTREAM_GREEDY_LONGEST_ALIGNMENTS):
+        words = list(characters)
+        cases.append(aligned_case(nlp, f'upstream-greedy-longest-{index}', ' '.join(words), noun_document(nlp, words),
+                                  [GreedyRule('PATTERN', [upstream_pattern(notation)], Greedy.LONGEST)]))
+    # Every sequence of up to three repetition operators, where most merging of paths happens.
+    sequences = unfiltered(exhaustive_rules())
+    for words in binary_words():
+        cases.append(aligned_case(nlp, 'binary-' + (''.join(words) or 'empty'), ' '.join(words), noun_document(nlp, words), sequences))
+    branching = unfiltered(branching_rules())
+    for words in ALIGNMENT_BRANCHING_WORDS:
+        cases.append(aligned_case(nlp, f'branching-{len(words)}-' + ''.join(word[0] for word in words), ' '.join(words),
+                                  noun_document(nlp, words), branching))
+    # Several rules, FIRST and LONGEST filters, and rules without a filter among them.
+    interactions = greedy_interaction_rules()
+    for name, words in GREEDY_INTERACTION_WORDS:
+        cases.append(aligned_case(nlp, f'rules-{name}', ' '.join(words), noun_document(nlp, words), interactions))
+    cases.append(aligned_case(nlp, 'rules-pipeline', GREEDY_PIPELINE_TEXT, nlp(GREEDY_PIPELINE_TEXT), interactions))
+    # Annotation, set and negated conditions on pipeline documents, Unicode and the empty text.
+    annotated = unfiltered(rules())
+    for name, text in ALIGNMENT_PIPELINE_TEXTS:
+        cases.append(aligned_case(nlp, f'pipeline-{name}', text, nlp(text), annotated))
+    source = Path(spacy.__file__).parent / 'matcher' / 'matcher.pyx'
+    return Fixture(Versions(spacy.__version__, thinc.__version__), 'en_core_web_md 3.8.0', hashlib.sha256(source.read_bytes()).hexdigest(), cases)
+
+
 def generate(exhaustive: bool = False, branching: bool = False, lower: bool = False, flags: bool = False,
-             length: bool = False, more_flags: bool = False, sets: bool = False, greedy: bool = False) -> Fixture:
+             length: bool = False, more_flags: bool = False, sets: bool = False, greedy: bool = False,
+             alignments: bool = False) -> Fixture:
     if (spacy.__version__, thinc.__version__) != ('3.8.14', '8.3.13'):
         raise ValueError('Use the pinned reference environment')
     nlp = spacy.load('en_core_web_md')
@@ -491,6 +642,8 @@ def generate(exhaustive: bool = False, branching: bool = False, lower: bool = Fa
         return generate_sets(nlp)
     if greedy:
         return generate_greedy(nlp)
+    if alignments:
+        return generate_alignments(nlp)
     if exhaustive or branching:
         return generate_exhaustive(nlp, branching)
     cases: list[Case] = []
@@ -522,6 +675,7 @@ def main() -> None:
     modes.add_argument('--more-flags', action='store_true')
     modes.add_argument('--sets', action='store_true')
     modes.add_argument('--greedy', action='store_true')
+    modes.add_argument('--alignments', action='store_true')
     args = parser.parse_args()
     output: object = args.output
     if not isinstance(output, Path):
@@ -552,7 +706,10 @@ def main() -> None:
     greedy_mode: object = args.greedy
     if not isinstance(greedy_mode, bool):
         raise TypeError('Greedy flag must be boolean')
-    fixture = generate(exhaustive, branching, lower_mode, flag_mode, length_mode, more_flag_mode, set_mode, greedy_mode)
+    alignment_mode: object = args.alignments
+    if not isinstance(alignment_mode, bool):
+        raise TypeError('Alignments flag must be boolean')
+    fixture = generate(exhaustive, branching, lower_mode, flag_mode, length_mode, more_flag_mode, set_mode, greedy_mode, alignment_mode)
     write_fixture(output, fixture)
     print(f'{output}: {len(fixture.cases)} cases, {sum(len(case.tokens) for case in fixture.cases)} tokens, '
           f'{sum(len(case.rules) for case in fixture.cases)} rule registrations, '

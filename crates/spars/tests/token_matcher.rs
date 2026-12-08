@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use spars::{Doc, Greedy, Span, Token, TokenMatch, TokenMatcher, TokenPattern, TokenRuleOptions};
+use spars::{
+    Doc, Greedy, Span, Token, TokenMatch, TokenMatchOptions, TokenMatcher, TokenPattern,
+    TokenRuleOptions,
+};
 use std::collections::BTreeMap;
 mod support;
 
@@ -666,6 +669,70 @@ fn greedy_fixture() -> Fixture<GreedyCase> {
         registered(|rule| matches!(rule.greedy, Some(RecordedGreedy::Longest))),
         2094
     );
+    fixture
+}
+#[test]
+fn official_alignments_name_the_pattern_item_of_every_matched_token() {
+    let mut options = TokenMatchOptions::default();
+    options.alignments = true;
+    for case in alignment_fixture().cases {
+        let doc = document(&case);
+        let mut matcher = TokenMatcher::new();
+        for rule in &case.rules {
+            register(&mut matcher, rule);
+        }
+        assert_same_matches(
+            &format!("{}: {:?}", case.id, case.text),
+            &matcher.find_matches_with(&doc, options.clone()).unwrap(),
+            &case.expected,
+        );
+    }
+}
+#[test]
+fn official_alignment_cases_without_alignments_return_the_same_matches() {
+    for case in alignment_fixture().cases {
+        let doc = document(&case);
+        let mut matcher = TokenMatcher::new();
+        for rule in &case.rules {
+            register(&mut matcher, rule);
+        }
+        let without: Vec<TokenMatch> = case
+            .expected
+            .iter()
+            .cloned()
+            .map(|mut found| {
+                found.alignments = None;
+                found
+            })
+            .collect();
+        assert_same_matches(
+            &format!("{}: {:?}", case.id, case.text),
+            &matcher.find_matches(&doc).unwrap(),
+            &without,
+        );
+    }
+}
+fn alignment_fixture() -> Fixture {
+    let fixture: Fixture = serde_json::from_slice(
+        &std::fs::read("../../fixtures/token-match-alignments-v1.expected.json").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fixture.versions["spacy"], "3.8.14");
+    assert_eq!(fixture.versions["thinc"], "8.3.13");
+    let total = |count: fn(&Case) -> usize| fixture.cases.iter().map(count).sum::<usize>();
+    assert_eq!(fixture.cases.len(), 90);
+    assert_eq!(total(|case| case.tokens.len()), 368);
+    assert_eq!(total(|case| case.rules.len()), 5539);
+    assert_eq!(total(|case| case.expected.len()), 7930);
+    for case in &fixture.cases {
+        for found in &case.expected {
+            let alignments = found
+                .alignments
+                .as_ref()
+                .expect("every recorded match has alignments");
+            assert_eq!(alignments.len(), found.end.0 - found.start.0, "{}", case.id);
+        }
+    }
     fixture
 }
 /// Fail with the first position where the two lists differ, since a case can hold hundreds of

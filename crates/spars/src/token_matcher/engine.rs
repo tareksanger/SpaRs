@@ -1,5 +1,5 @@
 use super::start_index::StartIndex;
-use super::{CompiledPattern, Quantifier, TokenMatch};
+use super::{CompiledPattern, PatternItemIndex, Quantifier, TokenMatch};
 use crate::dependency_matcher::predicates::{validate_constraints, Needs, TokenValues};
 use crate::{Doc, Lexicon, Result, TokenIndex};
 use std::collections::HashSet;
@@ -26,6 +26,7 @@ pub(super) fn find(
     starts: Starts<'_>,
     doc: &Doc,
     lexicon: Option<&Lexicon>,
+    alignments: bool,
 ) -> Result<Vec<TokenMatch>> {
     if patterns.iter().all(|pattern| pattern.nodes.is_empty()) {
         return Ok(Vec::new());
@@ -44,10 +45,76 @@ pub(super) fn find(
     let values = TokenValues::new(doc, needs, lexicon)?;
     // For short patterns the extra lookup costs more than repeated suffix work.
     // Separate compiled paths keep ordinary matching free of per-state overhead.
-    if patterns.iter().any(needs_suffix_cache) {
-        run::<true>(patterns, starts, doc, &values)
-    } else {
-        run::<false>(patterns, starts, doc, &values)
+    match (patterns.iter().any(needs_suffix_cache), alignments) {
+        (true, false) => run::<true, NoPaths>(patterns, starts, doc, &values),
+        (false, false) => run::<false, NoPaths>(patterns, starts, doc, &values),
+        (true, true) => run::<true, PathArena>(patterns, starts, doc, &values),
+        (false, true) => run::<false, PathArena>(patterns, starts, doc, &values),
+    }
+}
+
+/// The record a search path keeps of the tokens it consumed, from which a match's alignments
+/// are read. spaCy records `(item, length)` at every node a path visits and reports, for each
+/// length, the largest item recorded at it (`matcher.pyx`, `Matcher.__call__`). Items never
+/// decrease along a path, so that is the item of the node that consumed the token, which is
+/// what [`Paths::consume`] records.
+trait Paths: Default {
+    /// A path's position in the record; copied with its search state.
+    type Path: Copy;
+    /// The path of a state that has consumed no token.
+    fn root(&self) -> Self::Path;
+    /// `path` followed by one token consumed by pattern item `item`.
+    fn consume(&mut self, path: Self::Path, item: usize) -> Self::Path;
+    /// The items of the first `length` tokens of `path`, or `None` when nothing is recorded.
+    fn alignments(&self, path: Self::Path, length: usize) -> Option<Vec<PatternItemIndex>>;
+}
+
+/// Records nothing; the search without alignments.
+#[derive(Default)]
+struct NoPaths;
+impl Paths for NoPaths {
+    type Path = ();
+    fn root(&self) {}
+    fn consume(&mut self, _path: (), _item: usize) {}
+    fn alignments(&self, _path: (), _length: usize) -> Option<Vec<PatternItemIndex>> {
+        None
+    }
+}
+
+/// Every consumed token of every path, as a tree: each step names its item and the step
+/// before it, so a branch shares the steps it was copied from.
+#[derive(Default)]
+struct PathArena {
+    steps: Vec<Step>,
+}
+struct Step {
+    item: usize,
+    previous: Option<usize>,
+}
+impl Paths for PathArena {
+    /// The index of the path's last step in `steps`; `None` before the first token.
+    type Path = Option<usize>;
+    fn root(&self) -> Option<usize> {
+        None
+    }
+    fn consume(&mut self, path: Option<usize>, item: usize) -> Option<usize> {
+        self.steps.push(Step {
+            item,
+            previous: path,
+        });
+        Some(self.steps.len() - 1)
+    }
+    fn alignments(&self, path: Option<usize>, length: usize) -> Option<Vec<PatternItemIndex>> {
+        let mut items = Vec::with_capacity(length);
+        let mut step = path;
+        while let Some(index) = step {
+            items.push(PatternItemIndex(self.steps[index].item));
+            step = self.steps[index].previous;
+        }
+        // A match covers exactly the tokens its path consumed.
+        debug_assert_eq!(items.len(), length);
+        items.reverse();
+        Some(items)
     }
 }
 
@@ -62,7 +129,7 @@ fn needs_suffix_cache(pattern: &CompiledPattern) -> bool {
 }
 
 #[inline(never)]
-fn run<const CACHE_SUFFIXES: bool>(
+fn run<const CACHE_SUFFIXES: bool, P: Paths>(
     patterns: &[CompiledPattern],
     starts: Starts<'_>,
     doc: &Doc,
@@ -87,12 +154,15 @@ fn run<const CACHE_SUFFIXES: bool>(
     let mut touched: Vec<usize> = Vec::new();
     let mut dirty = vec![false; patterns.len()];
     let mut candidates = Vec::new();
-    let mut emit = |pattern: usize, start: usize, end: usize| {
+    let mut paths = P::default();
+    // A match found by several paths keeps the alignments of the first, as in spaCy.
+    let mut emit = |paths: &P, pattern: usize, start: usize, end: usize, path: P::Path| {
         if start < end && seen.insert((patterns[pattern].name.as_str(), start, end)) {
             output.push(TokenMatch {
                 rule: patterns[pattern].name.clone(),
                 start: TokenIndex(start),
                 end: TokenIndex(end),
+                alignments: paths.alignments(path, end - start),
             });
         }
     };
@@ -118,12 +188,16 @@ fn run<const CACHE_SUFFIXES: bool>(
                 );
             }
         }
-        states.extend(candidates.iter().map(|&pattern| State {
-            pattern,
-            node: 0,
-            start: index,
+        let root = paths.root();
+        states.extend(candidates.iter().map(|&pattern| {
+            let state = State {
+                pattern,
+                node: 0,
+                start: index,
+            };
+            (state, root)
         }));
-        for mut state in states.drain(..) {
+        for (mut state, path) in states.drain(..) {
             let pattern = &patterns[state.pattern];
             loop {
                 // Reaching the same state at this token repeats the same emissions
@@ -159,39 +233,41 @@ fn run<const CACHE_SUFFIXES: bool>(
                     Quantifier::One | Quantifier::Negated => {
                         let matches = matches != matches!(node.quantifier, Quantifier::Negated);
                         if matches {
+                            let consumed = paths.consume(path, node.item);
                             if final_node {
-                                emit(state.pattern, state.start, index + 1);
+                                emit(&paths, state.pattern, state.start, index + 1, consumed);
                             } else {
                                 state.node += 1;
-                                retained.push(state);
+                                retained.push((state, consumed));
                             }
                         }
                         break;
                     }
                     Quantifier::Star => {
                         if final_node {
-                            emit(state.pattern, state.start, index);
+                            emit(&paths, state.pattern, state.start, index, path);
                             if matches {
-                                retained.push(state);
+                                retained.push((state, paths.consume(path, node.item)));
                             }
                             break;
                         }
                         if matches {
-                            branches.push(state);
+                            branches.push((state, paths.consume(path, node.item)));
                         }
                         state.node += 1;
                     }
                     Quantifier::Optional => {
                         if final_node {
-                            emit(state.pattern, state.start, index);
+                            emit(&paths, state.pattern, state.start, index, path);
                             if matches {
-                                emit(state.pattern, state.start, index + 1);
+                                let consumed = paths.consume(path, node.item);
+                                emit(&paths, state.pattern, state.start, index + 1, consumed);
                             }
                             break;
                         }
                         state.node += 1;
                         if matches {
-                            branches.push(state);
+                            branches.push((state, paths.consume(path, node.item)));
                         }
                     }
                 }
@@ -199,19 +275,20 @@ fn run<const CACHE_SUFFIXES: bool>(
         }
         // Equivalent states have identical future emissions. Retaining their first
         // occurrence preserves match order while avoiding combinatorial path growth.
+        // The path is not part of the key: the first occurrence's path is the one spaCy reports.
         unique_states.clear();
-        for state in retained.drain(..).chain(branches.drain(..)) {
+        for (state, path) in retained.drain(..).chain(branches.drain(..)) {
             if unique_states.insert(state) {
-                states.push(state);
+                states.push((state, path));
             }
         }
     }
-    for state in states {
+    for (state, path) in states {
         if patterns[state.pattern].nodes[state.node..]
             .iter()
             .all(|node| matches!(node.quantifier, Quantifier::Star | Quantifier::Optional))
         {
-            emit(state.pattern, state.start, doc.tokens().len());
+            emit(&paths, state.pattern, state.start, doc.tokens().len(), path);
         }
     }
     Ok(output)

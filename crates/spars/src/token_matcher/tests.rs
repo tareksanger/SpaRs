@@ -410,6 +410,31 @@ fn random_pattern(rng: &mut Xorshift) -> TokenPattern {
 }
 
 type Outcome = std::result::Result<Vec<(String, usize, usize)>, String>;
+type AlignedOutcome = std::result::Result<Vec<(String, usize, usize, Vec<usize>)>, String>;
+fn with_alignments() -> TokenMatchOptions {
+    TokenMatchOptions {
+        alignments: true,
+        ..TokenMatchOptions::default()
+    }
+}
+fn aligned_outcome(result: Result<Vec<TokenMatch>>) -> AlignedOutcome {
+    result
+        .map(|matches| {
+            matches
+                .into_iter()
+                .map(|m| {
+                    let alignments = m
+                        .alignments
+                        .expect("alignments were requested")
+                        .into_iter()
+                        .map(|item| item.0)
+                        .collect();
+                    (m.rule, m.start.0, m.end.0, alignments)
+                })
+                .collect()
+        })
+        .map_err(|error| format!("{error:?}"))
+}
 fn outcome(result: Result<Vec<TokenMatch>>) -> Outcome {
     result
         .map(|matches| {
@@ -466,8 +491,27 @@ fn indexed_starts_match_starting_every_pattern_at_every_token() {
             };
             for doc in &docs {
                 let indexed = outcome(matcher.find_matches(doc));
-                let reference = outcome(matcher.find_matches_unindexed(doc));
+                let reference = outcome(matcher.find_matches_unindexed(doc, false));
                 assert_eq!(indexed, reference, "seed {seed}, document {:?}", doc.text);
+                let aligned = aligned_outcome(matcher.find_matches_with(doc, with_alignments()));
+                assert_eq!(
+                    aligned,
+                    aligned_outcome(matcher.find_matches_unindexed(doc, true)),
+                    "alignments, seed {seed}, document {:?}",
+                    doc.text
+                );
+                assert_eq!(
+                    aligned.clone().map(|found| found
+                        .into_iter()
+                        .map(|(rule, start, end, _)| (rule, start, end))
+                        .collect()),
+                    indexed,
+                    "alignments change the matches, seed {seed}, document {:?}",
+                    doc.text
+                );
+                for (_, start, end, alignments) in aligned.iter().flatten() {
+                    assert_eq!(alignments.len(), end - start, "seed {seed}");
+                }
                 compared += 1;
                 match indexed {
                     Ok(found) if !found.is_empty() => {
@@ -546,7 +590,7 @@ fn removal_keeps_indexed_starts_in_registration_order() {
     let checked = |matcher: &TokenMatcher, text: &str| {
         let found = spans(matcher, text);
         assert_eq!(
-            outcome(matcher.find_matches_unindexed(&doc(text))),
+            outcome(matcher.find_matches_unindexed(&doc(text), false)),
             Ok(found.clone())
         );
         found
@@ -643,7 +687,7 @@ fn rejected_registration_leaves_indexed_starts_unchanged() {
     let found = spans(&matcher, "xyx");
     assert_eq!(found, [("good".into(), 0, 1), ("good".into(), 2, 3)]);
     assert_eq!(
-        outcome(matcher.find_matches_unindexed(&doc("xyx"))),
+        outcome(matcher.find_matches_unindexed(&doc("xyx"), false)),
         Ok(found)
     );
 }
@@ -1098,7 +1142,7 @@ fn batch_removal_keeps_indexed_starts_consistent() {
         let found = spans(&matcher, text);
         assert_eq!(found, spans(&fresh, text), "{text}");
         assert_eq!(
-            outcome(matcher.find_matches_unindexed(&doc(text))),
+            outcome(matcher.find_matches_unindexed(&doc(text), false)),
             Ok(found),
             "{text}"
         );
