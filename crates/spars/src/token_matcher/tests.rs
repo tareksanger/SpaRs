@@ -1,6 +1,6 @@
 use super::*;
 use crate::Token;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 fn doc(text: &str) -> Doc {
@@ -435,6 +435,63 @@ fn aligned_outcome(result: Result<Vec<TokenMatch>>) -> AlignedOutcome {
         })
         .map_err(|error| format!("{error:?}"))
 }
+/// The tokens of `doc` that `item`'s conditions accept, from a search for the item alone, which
+/// records no path.
+fn accepted_tokens(item: &TokenPatternItem, doc: &Doc) -> Vec<bool> {
+    let mut matcher = TokenMatcher::new();
+    let alone = TokenPatternItem {
+        constraints: item.constraints.clone(),
+        repetition: Repetition::Once,
+    };
+    matcher
+        .add(
+            "item",
+            vec![TokenPattern {
+                tokens: vec![alone],
+            }],
+        )
+        .unwrap();
+    let mut accepted = vec![false; doc.tokens().len()];
+    // An item whose conditions need an annotation the document lacks can only be a zero-count
+    // item, which the full search drops; it accepts no token.
+    for found in matcher.find_matches(doc).unwrap_or_default() {
+        accepted[found.start.0] = true;
+    }
+    accepted
+}
+
+/// Whether `alignments` is a way through `pattern` for the tokens from `start`: items never
+/// decrease, each token passes its item's conditions (or fails them, for `Negated`), and each
+/// item takes as many tokens as its repetition allows. `accepted[i]` is
+/// [`accepted_tokens`] for item `i`.
+fn is_path(
+    pattern: &TokenPattern,
+    accepted: &[Vec<bool>],
+    start: usize,
+    alignments: &[usize],
+) -> bool {
+    if alignments.windows(2).any(|pair| pair[1] < pair[0]) {
+        return false;
+    }
+    let passes = alignments.iter().enumerate().all(|(offset, &item)| {
+        item < pattern.tokens.len()
+            && accepted[item][start + offset]
+                != matches!(pattern.tokens[item].repetition, Repetition::Negated)
+    });
+    passes
+        && pattern.tokens.iter().enumerate().all(|(index, item)| {
+            let count = alignments.iter().filter(|&&used| used == index).count();
+            let (min, max) = match item.repetition {
+                Repetition::Once | Repetition::Negated => (1, Some(1)),
+                Repetition::Optional => (0, Some(1)),
+                Repetition::ZeroOrMore => (0, None),
+                Repetition::OneOrMore => (1, None),
+                Repetition::Range { min, max } => (min, max),
+            };
+            min <= count && max.is_none_or(|max| count <= max)
+        })
+}
+
 fn outcome(result: Result<Vec<TokenMatch>>) -> Outcome {
     result
         .map(|matches| {
@@ -454,6 +511,8 @@ fn indexed_starts_match_starting_every_pattern_at_every_token() {
     let mut rejected = 0;
     // Matches from rules whose every pattern is reached only through the value index.
     let mut indexed_matches = 0;
+    // Aligned matches checked against their rule's patterns without the search's path record.
+    let mut paths_checked = 0;
     for seed in 1..=300u64 {
         let mut rng = Xorshift(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let docs: Vec<Doc> = (0..6)
@@ -509,8 +568,33 @@ fn indexed_starts_match_starting_every_pattern_at_every_token() {
                     "alignments change the matches, seed {seed}, document {:?}",
                     doc.text
                 );
-                for (_, start, end, alignments) in aligned.iter().flatten() {
+                // Per rule, per pattern, per item: which tokens the item's conditions accept.
+                let mut accepted_by_rule: HashMap<&str, Vec<Vec<Vec<bool>>>> = HashMap::new();
+                for (rule, start, end, alignments) in aligned.iter().flatten() {
                     assert_eq!(alignments.len(), end - start, "seed {seed}");
+                    let patterns = matcher.get(rule).unwrap();
+                    let accepted = accepted_by_rule.entry(rule).or_insert_with(|| {
+                        patterns
+                            .iter()
+                            .map(|pattern| {
+                                pattern
+                                    .tokens
+                                    .iter()
+                                    .map(|item| accepted_tokens(item, doc))
+                                    .collect()
+                            })
+                            .collect()
+                    });
+                    let valid = patterns
+                        .iter()
+                        .zip(accepted.iter())
+                        .any(|(pattern, accepted)| is_path(pattern, accepted, *start, alignments));
+                    assert!(
+                        valid,
+                        "no pattern of {rule} allows {alignments:?} at {start}, seed {seed}, document {:?}",
+                        doc.text
+                    );
+                    paths_checked += 1;
                 }
                 compared += 1;
                 match indexed {
@@ -531,6 +615,10 @@ fn indexed_starts_match_starting_every_pattern_at_every_token() {
     // registrations, and missing-annotation errors.
     assert!(nonempty > compared / 4, "{nonempty} of {compared}");
     assert!(indexed_matches > 1000, "{indexed_matches} indexed matches");
+    assert!(
+        paths_checked > 1000,
+        "{paths_checked} alignment paths checked"
+    );
     assert!(rejected > 10, "{rejected} rejected registrations");
     assert!(
         errors > 0 && errors < compared / 2,

@@ -714,15 +714,16 @@ fn official_alignment_cases_without_alignments_return_the_same_matches() {
 }
 #[test]
 fn alignments_stay_exact_on_documents_long_enough_to_reclaim_path_records() {
-    // 30,000 filler words, `first`, 9,998 more, `last`. Rule `D` records a run at every `w0` and
-    // drops it a token later, so records die before and after rule `R` records its own; and at
-    // every token after `first`, `R`'s path leaving the `*` for the single `{}` records a run
-    // that dies a token later. The search frees records many times, moving `R`'s surviving
-    // records, before the match at the end reads them.
-    let (before, middle) = (30_000, 9_998);
+    // 30,000 filler words, `first`, `second`, 9,997 more, `last`: 40,000 tokens. Rule `D` records
+    // a run at every `w0` and drops it a token later, so records die before and after rule `R`
+    // records its own; and at every token after `second`, `R`'s path leaving the `*` for the
+    // single `{}` records a run that dies a token later. `R`'s surviving path closes two runs,
+    // one for `first` and one for `second` linked to it, and the search frees records many
+    // times, moving both and the link between them, before the match at the end reads them.
+    let (before, middle) = (30_000, 9_997);
     let filler = |i: usize| format!("w{}", i % 7);
     let mut words: Vec<String> = (0..before).map(filler).collect();
-    words.push("first".to_owned());
+    words.extend(["first".to_owned(), "second".to_owned()]);
     words.extend((0..middle).map(filler));
     words.push("last".to_owned());
     let mut tokens = Vec::with_capacity(words.len());
@@ -756,6 +757,7 @@ fn alignments_stay_exact_on_documents_long_enough_to_reclaim_path_records() {
     .unwrap();
     let pattern: TokenPattern = serde_json::from_value(serde_json::json!({"tokens": [
         {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "first"}}], "repetition": {"kind": "once"}},
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "second"}}], "repetition": {"kind": "once"}},
         {"constraints": [], "repetition": {"kind": "zero_or_more"}},
         {"constraints": [], "repetition": {"kind": "once"}},
         {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "last"}}], "repetition": {"kind": "once"}}
@@ -774,11 +776,12 @@ fn alignments_stay_exact_on_documents_long_enough_to_reclaim_path_records() {
     options.alignments = true;
 
     // `D` never matches. Only one `R` path reaches `last`: the `{}` takes the token before it and the `*` every
-    // token between `first` and that one.
-    let mut expected = vec![PatternItemIndex(0)];
-    expected.extend(std::iter::repeat_n(PatternItemIndex(1), middle - 1));
-    expected.extend([PatternItemIndex(2), PatternItemIndex(3)]);
+    // token between `second` and that one.
+    let mut expected = vec![PatternItemIndex(0), PatternItemIndex(1)];
+    expected.extend(std::iter::repeat_n(PatternItemIndex(2), middle - 1));
+    expected.extend([PatternItemIndex(3), PatternItemIndex(4)]);
     let found = matcher.find_matches_with(&doc, options).unwrap();
+    assert_eq!(words.len(), 40_000);
     assert_eq!(found.len(), 1);
     assert_eq!(
         (found[0].start, found[0].end),
@@ -794,10 +797,10 @@ fn alignment_fixture() -> Fixture {
     assert_eq!(fixture.versions["spacy"], "3.8.14");
     assert_eq!(fixture.versions["thinc"], "8.3.13");
     let total = |count: fn(&Case) -> usize| fixture.cases.iter().map(count).sum::<usize>();
-    assert_eq!(fixture.cases.len(), 90);
-    assert_eq!(total(|case| case.tokens.len()), 368);
-    assert_eq!(total(|case| case.rules.len()), 5539);
-    assert_eq!(total(|case| case.expected.len()), 7930);
+    assert_eq!(fixture.cases.len(), 121);
+    assert_eq!(total(|case| case.tokens.len()), 466);
+    assert_eq!(total(|case| case.rules.len()), 5911);
+    assert_eq!(total(|case| case.expected.len()), 8511);
     for case in &fixture.cases {
         for found in &case.expected {
             let alignments = found

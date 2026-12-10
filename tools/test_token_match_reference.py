@@ -533,9 +533,9 @@ class TokenReferenceTests(unittest.TestCase):
 
     def test_frozen_alignment_suite_counts(self) -> None:
         cases = recorded_alignment_cases()
-        self.assertEqual(len(cases), 90)
-        self.assertEqual(sum(len(case.tokens) for case in cases), 368)
-        self.assertEqual(sum(len(case.expected) for case in cases), 7930)
+        self.assertEqual(len(cases), 121)
+        self.assertEqual(sum(len(case.tokens) for case in cases), 466)
+        self.assertEqual(sum(len(case.expected) for case in cases), 8511)
         for case_id in ('binary-empty', 'rules-empty', 'pipeline-empty'):
             self.assertEqual(next(case for case in cases if case.id == case_id).expected, [])
 

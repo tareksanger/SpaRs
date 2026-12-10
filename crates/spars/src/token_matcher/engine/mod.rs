@@ -101,8 +101,9 @@ struct PathArena {
 /// Marks a path with no closed run.
 const NO_RUN: usize = usize::MAX;
 
-/// The fewest runs worth a reclaim pass. Unit tests reclaim at every opportunity, so the
-/// randomized comparisons exercise compaction on small documents.
+/// The fewest runs worth a reclaim pass. Unit tests lower it to 1, so the randomized
+/// comparisons free and move runs even on short documents; each pass still waits for the
+/// growth set in [`Paths::reclaim`] before the next.
 const MIN_RECLAIM: usize = if cfg!(test) { 1 } else { 4096 };
 
 #[derive(Clone, Copy)]
@@ -174,7 +175,8 @@ impl Paths for PathArena {
                 previous,
             } = self.runs[previous];
         }
-        debug_assert_eq!(end, 0);
+        // Every token of the match was consumed by the path; an unfilled entry would read as item 0.
+        assert_eq!(end, 0, "an alignment path covers exactly its match");
         Some(items)
     }
     fn reclaim(&mut self, live: &mut [(State, RunPath)]) {
@@ -396,3 +398,6 @@ fn run<const CACHE_SUFFIXES: bool, P: Paths>(
     }
     Ok(output)
 }
+
+#[cfg(test)]
+mod tests;

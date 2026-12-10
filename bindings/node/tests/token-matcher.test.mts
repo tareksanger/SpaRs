@@ -400,11 +400,11 @@ test('TokenMatcher greedy option follows spaCy Matcher.add', async () => {
 });
 
 test('TokenMatcher alignments match the frozen official suite', async () => {
-  // Expected values come from spaCy 3.8.14 `Matcher(doc, with_alignments=True)`; see
+  // Expected values come from spaCy 3.8.14 `matcher(doc, with_alignments=True)`; see
   // fixtures/README.md for the cases.
   const fixture = record(JSON.parse(readFileSync(new URL('../../../fixtures/token-match-alignments-v1.expected.json', import.meta.url), 'utf8')));
   const items = array(fixture.cases).map(record);
-  assert.equal(items.length, 90);
+  assert.equal(items.length, 121);
   let matchCount = 0;
   for (const item of items) {
     const matcher = new TokenMatcher();
@@ -422,10 +422,10 @@ test('TokenMatcher alignments match the frozen official suite', async () => {
     // Without the option the same matches come back, without the `alignments` key.
     assert.deepEqual(await matcher.findMatches(doc), expected.map(({ rule, start, end }) => ({ rule, start, end })), string(item.id));
   }
-  assert.equal(matchCount, 7930);
+  assert.equal(matchCount, 8511);
 });
 
-test('TokenMatcher findMatches options leave alignments out unless requested and reject unknown values', async () => {
+test('TokenMatcher findMatches options leave alignments out unless requested and reject invalid options through the promise', async () => {
   const matcher = new TokenMatcher();
   matcher.add('r', [wildcard({ kind: 'one_or_more' })]);
   const doc = plainDoc('ab');
@@ -440,8 +440,12 @@ test('TokenMatcher findMatches options leave alignments out unless requested and
     { rule: 'r', start: 0, end: 2, alignments: [0, 0] },
     { rule: 'r', start: 1, end: 2, alignments: [0] },
   ]);
-  for (const options of [{ alignments: 1 }, { alignments: 'true' }, { as_spans: true }, { alignments: true, with_alignments: true }, [], true]) {
-    await assert.rejects(async () => search(options), hasCode('InvalidArg'), JSON.stringify(options));
+  for (const options of [{ alignments: 1 }, { alignments: 'true' }, { as_spans: true }, { alignments: true, with_alignments: true }, [], true, 1]) {
+    // The call returns a promise that rejects; it does not throw before returning.
+    let pending: Promise<unknown> | undefined;
+    assert.doesNotThrow(() => { pending = search(options); }, JSON.stringify(options));
+    assert.ok(pending instanceof Promise, JSON.stringify(options));
+    await assert.rejects(pending, hasCode('InvalidArg'), JSON.stringify(options));
   }
 });
 

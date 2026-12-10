@@ -570,6 +570,26 @@ def upstream_pattern(notation: str) -> Pattern:
     return Pattern(items)
 
 
+def alignment_range_rules() -> list[Rule]:
+    """Patterns whose alignments depend on how a range is expanded beside other items, on items
+    that take no tokens between others, and on which of a rule's patterns spaCy finds first."""
+    star, optional, plus = Repetition('zero_or_more'), Repetition('optional'), Repetition('one_or_more')
+    return [
+        Rule('range_1_2_range_1_2', [Pattern([word('a', Range(1, 2)), word('a', Range(1, 2))])]),
+        Rule('range_0_2_star', [Pattern([word('a', Range(0, 2)), word('a', star)])]),
+        Rule('range_2_open_optional', [Pattern([word('a', Range(2, None)), word('a', optional)])]),
+        Rule('star_range_1_2', [Pattern([word('a', star), word('a', Range(1, 2))])]),
+        Rule('optional_range_0_2_once', [Pattern([word('a', optional), word('a', Range(0, 2)), word('a')])]),
+        Rule('range_1_3_plus_b', [Pattern([word('a', Range(1, 3)), word('a', plus), word('b', optional)])]),
+        Rule('once_range_0_0_b', [Pattern([word('a'), word('a', Range(0, 0)), word('b')])]),
+        Rule('once_range_0_0_star', [Pattern([word('a'), word('b', Range(0, 0)), word('a', star)])]),
+        Rule('range_0_0_between_ranges', [Pattern([word('a', Range(1, 2)), word('a', Range(0, 0)), word('a', Range(0, 2))])]),
+        Rule('patterns_plus_b_or_once_star_b', [Pattern([word('a', plus), word('b')]), Pattern([word('a'), word('a', star), word('b')])]),
+        Rule('patterns_once_star_b_or_plus_b', [Pattern([word('a'), word('a', star), word('b')]), Pattern([word('a', plus), word('b')])]),
+        Rule('patterns_optional_b_or_b', [Pattern([word('a', optional), word('b')]), Pattern([Item([]), word('b')])]),
+    ]
+
+
 def unfiltered(registrations: list[Rule]) -> list[GreedyRule]:
     return [GreedyRule(rule.name, rule.patterns, None) for rule in registrations]
 
@@ -618,6 +638,10 @@ def generate_alignments(nlp: Language) -> Fixture:
     annotated = unfiltered(rules())
     for name, text in ALIGNMENT_PIPELINE_TEXTS:
         cases.append(aligned_case(nlp, f'pipeline-{name}', text, nlp(text), annotated))
+    # Ranges beside other items, items that take no tokens, and rules with several patterns.
+    ranges = unfiltered(alignment_range_rules())
+    for words in binary_words():
+        cases.append(aligned_case(nlp, 'ranges-' + (''.join(words) or 'empty'), ' '.join(words), noun_document(nlp, words), ranges))
     source = Path(spacy.__file__).parent / 'matcher' / 'matcher.pyx'
     return Fixture(Versions(spacy.__version__, thinc.__version__), 'en_core_web_md 3.8.0', hashlib.sha256(source.read_bytes()).hexdigest(), cases)
 
