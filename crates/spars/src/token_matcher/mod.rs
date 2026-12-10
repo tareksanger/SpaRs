@@ -47,16 +47,18 @@ pub struct TokenMatch {
     pub rule: String,
     pub start: TokenIndex,
     pub end: TokenIndex,
-    /// For each token from `start` to `end`, the item of the matched pattern that consumed it,
-    /// as spaCy's `with_alignments=True` reports. `Some` exactly when
-    /// [`TokenMatchOptions::alignments`] was set for the call, `None` otherwise; when `Some`, it
-    /// holds `end - start` indices.
+    /// For each token of the match, the item of the pattern that consumed it, as spaCy's
+    /// `with_alignments=True` reports: entry `i` belongs to token `start + i`, so the list holds
+    /// `end - start` entries. Items that consumed no token, such as an unmatched optional item, do
+    /// not appear. The match does not say which of the rule's patterns produced it; when several
+    /// patterns or paths of one rule match the same span, the first one found is kept, as in spaCy.
+    /// `Some` exactly when [`TokenMatchOptions::alignments`] was set for the call, `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alignments: Option<Vec<PatternItemIndex>>,
 }
-/// Zero-based position in a [`TokenPattern::tokens`] list, as the rule was added: a range such
-/// as `Range { min: 2, max: Some(3) }` is one item however many tokens it consumes. Distinct
-/// from [`TokenIndex`], which counts document tokens.
+/// Zero-based position in a [`TokenPattern::tokens`] list as written: a range such as
+/// `Range { min: 2, max: Some(3) }` is one item however many tokens it consumes. Distinct from
+/// [`TokenIndex`], which counts document tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatternItemIndex(pub usize);
 /// Settings for one search, passed to [`TokenMatcher::find_matches_with`]. Start from
@@ -314,7 +316,8 @@ impl TokenMatcher {
         self.find_matches_with(doc, TokenMatchOptions::default())
     }
     /// [`find_matches`](Self::find_matches) with per-call settings; the matches, their order and
-    /// the errors are the same for every setting. See [`TokenMatchOptions`].
+    /// the errors are the same for every setting. See [`TokenMatchOptions`] and the Token Matcher
+    /// guide's "See which pattern item matched each token" for an example.
     pub fn find_matches_with(
         &self,
         doc: &Doc,

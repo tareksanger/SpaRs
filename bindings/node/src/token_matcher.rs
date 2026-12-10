@@ -38,9 +38,11 @@ pub struct TokenMatch {
     pub start: u32,
     #[napi(ts_type = "import('./units.js').TokenIndex")]
     pub end: u32,
-    /// Present only when the call passed `{ alignments: true }`: for each token from `start` to
-    /// `end`, the index in the rule's `TokenPattern.tokens` of the item that consumed it, like
-    /// spaCy's `with_alignments=True`. A `range` item is one index however many tokens it takes.
+    /// Present only when the call passed `{ alignments: true }`: entry `i` is the index in the
+    /// matching pattern's `tokens` of the item that consumed token `start + i`, like spaCy's
+    /// `with_alignments=True`, so the array has `end - start` entries. A `range` item is one index
+    /// however many tokens it takes. The match does not say which of the rule's patterns matched;
+    /// for a rule with several patterns, the first pattern found for this span is used.
     #[napi(ts_type = "Array<import('./units.js').PatternItemIndex>")]
     pub alignments: Option<Vec<u32>>,
 }
@@ -143,8 +145,8 @@ fn greedy(name: &str) -> errors::Result<spars::Greedy> {
     }
 }
 
-/// Read the `options` argument of `TokenMatcher.add`; omitted, `undefined` and `null` give the
-/// defaults.
+/// Read the `options` argument of `TokenMatcher.findMatches`; omitted, `undefined` and `null`
+/// give the defaults.
 fn match_options(options: Option<Object>) -> Result<spars::TokenMatchOptions> {
     let mut native = spars::TokenMatchOptions::default();
     let Some(options) = options else {
@@ -268,7 +270,10 @@ impl TokenMatcher {
     /// order, and with `SPARS_BUSY` or `SPARS_INPUT_LIMIT` under `configureExecution` and
     /// `configureInputLimits`.
     ///
-    /// `options` takes spaCy's `with_alignments` as `alignments`; see `TokenMatchOptions`.
+    /// `options.alignments: true` adds `alignments` to every match, like spaCy's `with_alignments`
+    /// (see `TokenMatchOptions`); omitted, `undefined` or `null` options use the defaults. Options
+    /// that are not an object, an unknown option, or an `alignments` that is not a boolean make the
+    /// promise reject with `InvalidArg`; nothing is thrown synchronously.
     #[napi(
         strict,
         ts_generic_types = "const Options extends TokenMatchOptions | undefined | null = undefined",
