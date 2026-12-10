@@ -798,9 +798,9 @@ fn alignment_fixture() -> Fixture {
     assert_eq!(fixture.versions["thinc"], "8.3.13");
     let total = |count: fn(&Case) -> usize| fixture.cases.iter().map(count).sum::<usize>();
     assert_eq!(fixture.cases.len(), 121);
-    assert_eq!(total(|case| case.tokens.len()), 466);
+    assert_eq!(total(|case| case.tokens.len()), 459);
     assert_eq!(total(|case| case.rules.len()), 5911);
-    assert_eq!(total(|case| case.expected.len()), 8511);
+    assert_eq!(total(|case| case.expected.len()), 8135);
     for case in &fixture.cases {
         for found in &case.expected {
             let alignments = found

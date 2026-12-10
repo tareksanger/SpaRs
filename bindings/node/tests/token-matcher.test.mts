@@ -422,7 +422,7 @@ test('TokenMatcher alignments match the frozen official suite', async () => {
     // Without the option the same matches come back, without the `alignments` key.
     assert.deepEqual(await matcher.findMatches(doc), expected.map(({ rule, start, end }) => ({ rule, start, end })), string(item.id));
   }
-  assert.equal(matchCount, 8511);
+  assert.equal(matchCount, 8135);
 });
 
 test('TokenMatcher findMatches options leave alignments out unless requested and reject invalid options through the promise', async () => {

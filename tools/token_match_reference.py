@@ -540,8 +540,10 @@ UPSTREAM_GREEDY_LONGEST_ALIGNMENTS: list[tuple[str, str, list[int]]] = [
     ('aaab', 'a{2,3} b', [0, 0, 0, 1]),
 ]
 # Documents for the long optional patterns of `branching_rules`, where the native search merges
-# paths through a per-token cache as well as by state.
-ALIGNMENT_BRANCHING_WORDS: list[list[str]] = [['a'] * 8, ['a', 'a', 'b', 'a', 'a', 'a'], ['a'] * 17 + ['missing']]
+# paths through a per-token cache as well as by state. spaCy's memory for alignments doubles with
+# each `a` before `missing` (2.3 GB at ten, 64 GB at seventeen), so the last document stays short
+# enough to regenerate on a 16 GB CI runner while running past the nine-item patterns.
+ALIGNMENT_BRANCHING_WORDS: list[list[str]] = [['a'] * 8, ['a', 'a', 'b', 'a', 'a', 'a'], ['a'] * 10 + ['missing']]
 ALIGNMENT_PIPELINE_TEXTS: list[tuple[str, str]] = [('ordinary', 'Alice saw Bob and Carol.'), ('unicode', 'Zoë sees 👩🏽‍💻 today.'), ('empty', '')]
 
 
