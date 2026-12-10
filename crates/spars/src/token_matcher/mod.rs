@@ -42,10 +42,35 @@ pub enum Repetition {
 /// A nonempty match with an exclusive end token index.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct TokenMatch {
     pub rule: String,
     pub start: TokenIndex,
     pub end: TokenIndex,
+    /// For each token of the match, the item of the pattern that consumed it, as spaCy's
+    /// `with_alignments=True` reports: entry `i` belongs to token `start + i`, so the list holds
+    /// `end - start` entries. Items that consumed no token, such as an unmatched optional item, do
+    /// not appear. The match does not say which of the rule's patterns produced it; when several
+    /// patterns or paths of one rule match the same span, the first one found is kept, as in spaCy.
+    /// `Some` exactly when [`TokenMatchOptions::alignments`] was set for the call, `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignments: Option<Vec<PatternItemIndex>>,
+}
+/// Zero-based position in a [`TokenPattern::tokens`] list as written: a range such as
+/// `Range { min: 2, max: Some(3) }` is one item however many tokens it consumes. Distinct from
+/// [`TokenIndex`], which counts document tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternItemIndex(pub usize);
+/// Settings for one search, passed to [`TokenMatcher::find_matches_with`]. Start from
+/// [`TokenMatchOptions::default`] and assign fields; code outside this crate cannot use a struct
+/// literal. The default returns the same matches as [`TokenMatcher::find_matches`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TokenMatchOptions {
+    /// `true` fills [`TokenMatch::alignments`] for every match; `false` (the default) leaves it
+    /// `None` and skips the extra work. Corresponds to spaCy's `with_alignments` argument of
+    /// `Matcher.__call__`.
+    pub alignments: bool,
 }
 /// How a rule chooses among its own overlapping matches, set through
 /// [`TokenRuleOptions::greedy`]; the values of spaCy's `greedy` argument of `Matcher.add`. The
@@ -288,11 +313,22 @@ impl TokenMatcher {
     /// condition compares morphology and a token's morphology is not in spaCy's canonical
     /// `Field=Value|...` order.
     pub fn find_matches(&self, doc: &Doc) -> Result<Vec<TokenMatch>> {
+        self.find_matches_with(doc, TokenMatchOptions::default())
+    }
+    /// [`find_matches`](Self::find_matches) with per-call settings; the matches, their order and
+    /// the errors are the same for every setting. See [`TokenMatchOptions`] and the Token Matcher
+    /// guide's "See which pattern item matched each token" for an example.
+    pub fn find_matches_with(
+        &self,
+        doc: &Doc,
+        options: TokenMatchOptions,
+    ) -> Result<Vec<TokenMatch>> {
         let matches = engine::find(
             &self.compiled,
             engine::Starts::Indexed(&self.starts),
             doc,
             self.lexicon.as_ref(),
+            options.alignments,
         )?;
         Ok(self.keep_greedy(matches))
     }
@@ -328,12 +364,13 @@ impl TokenMatcher {
     }
     /// The same search, starting every pattern at every token as spaCy does.
     #[cfg(test)]
-    fn find_matches_unindexed(&self, doc: &Doc) -> Result<Vec<TokenMatch>> {
+    fn find_matches_unindexed(&self, doc: &Doc, alignments: bool) -> Result<Vec<TokenMatch>> {
         let matches = engine::find(
             &self.compiled,
             engine::Starts::All,
             doc,
             self.lexicon.as_ref(),
+            alignments,
         )?;
         Ok(self.keep_greedy(matches))
     }

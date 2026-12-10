@@ -6,3 +6,5 @@ export type CodePointOffset = number & { readonly __codePointOffset: unique symb
 export type Utf16Offset = number & { readonly __utf16Offset: unique symbol };
 /** Zero-based position in `Document.tokens`. A plain number at runtime. */
 export type TokenIndex = number & { readonly __tokenIndex: unique symbol };
+/** Zero-based position in one `TokenPattern.tokens` array as written; not a document token. A plain number at runtime. */
+export type PatternItemIndex = number & { readonly __patternItemIndex: unique symbol };

@@ -35,6 +35,7 @@ pub struct DependencyLink {
 /// A match, with token indices in the pattern's node order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct DependencyMatch {
     pub rule: String,
     pub tokens: Vec<TokenIndex>,

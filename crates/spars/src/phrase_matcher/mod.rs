@@ -226,6 +226,7 @@ impl PhrasePattern {
 /// A phrase occurrence; end is an exclusive document token index.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct PhraseMatch {
     pub rule: PhraseRuleId,
     pub start: TokenIndex,

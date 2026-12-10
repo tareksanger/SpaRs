@@ -4,8 +4,8 @@ import type { Document, Token, TokenAnnotations, Span, Stage, NativeDocument, Le
   DependencyLink, DependencyLabel, DependencyPattern, DependencyRelation, EntityIob, EntityLabel, EntityLabels, EntityInput, FineGrainedTag, ModelName,
   PhraseAttribute, SparsError, SparsErrorCode, TokenConstraint, TokenPattern, UniversalPos, EntityMatch, EntityPattern, RulerPattern,
   EntityRulerOptions, JsonInput, JsonValue, SpanGroup, SpanGroupAttrs, SpanGroupInput, SpanGroupKey, SpanInput, SpanLabel,
-  SpanFilter, SpanPattern, SpanRulerOptions, SpanRulerPattern, Greedy, TokenRuleOptions } from '../index.js';
-import type { ByteOffset, CodePointOffset, Utf16Offset, TokenIndex } from '../units.js';
+  SpanFilter, SpanPattern, SpanRulerOptions, SpanRulerPattern, Greedy, TokenRuleOptions, TokenMatchOptions, AlignedTokenMatch, TokenMatchFor } from '../index.js';
+import type { ByteOffset, CodePointOffset, Utf16Offset, TokenIndex, PatternItemIndex } from '../units.js';
 
 type Assert<T extends true> = T;
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
@@ -89,6 +89,15 @@ export type Contracts = [
   Assert<Equal<PhraseMatcher['attribute'], PhraseAttribute>>,
   Assert<Equal<PhraseMatch['start'], TokenIndex>>,
   Assert<Equal<TokenMatch['end'], TokenIndex>>,
+  // Alignments name pattern items, a unit distinct from document tokens, and are typed as present
+  // exactly when the call asks for them with a literal `true`.
+  Assert<Equal<TokenMatch['alignments'], PatternItemIndex[] | undefined>>,
+  Assert<Equal<AlignedTokenMatch['alignments'], PatternItemIndex[]>>,
+  Assert<Distinct<PatternItemIndex, TokenIndex>>,
+  Assert<Equal<TokenMatchOptions['alignments'], boolean | null | undefined>>,
+  Assert<Equal<TokenMatchFor<{ alignments: true }>, AlignedTokenMatch>>,
+  Assert<Equal<TokenMatchFor<{ alignments: boolean }>, TokenMatch>>,
+  Assert<Equal<TokenMatchFor<undefined>, TokenMatch>>,
   Assert<Equal<Awaited<ReturnType<typeof downloadModel>>, string>>,
   // Known labels autocomplete, while other labels remain accepted by default.
   Assert<Equal<'PERSON' extends EntityLabel ? true : false, true>>,
@@ -222,4 +231,21 @@ export function rejected(link: DependencyLink, constraint: TokenConstraint, docu
   // @ts-expect-error downloadModel installs only official pipelines
   void downloadModel('en_core_web_xl');
   void constraint;
+}
+
+/** The match type each `findMatches` call site sees. */
+export async function alignmentCalls(matcher: TokenMatcher, document: NativeDocument, requested: boolean): Promise<void> {
+  const aligned = await matcher.findMatches(document, { alignments: true });
+  const plain = await matcher.findMatches(document);
+  const dynamic = await matcher.findMatches(document, { alignments: requested });
+  const off = await matcher.findMatches(document, { alignments: false });
+  const checks: [
+    Assert<Equal<typeof aligned, AlignedTokenMatch[]>>,
+    Assert<Equal<typeof plain, TokenMatch[]>>,
+    Assert<Equal<typeof dynamic, TokenMatch[]>>,
+    Assert<Equal<typeof off, TokenMatch[]>>,
+  ] = [true, true, true, true];
+  void checks;
+  // @ts-expect-error findMatches takes only the documented options.
+  await matcher.findMatches(document, { with_alignments: true });
 }

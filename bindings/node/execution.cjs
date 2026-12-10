@@ -239,7 +239,7 @@ function install(binding) {
  * Run document searches through the scheduler and count them per receiver, so rule changes can
  * be rejected while a search is queued or running.
  * @template {string} S
- * @param {Record<S, (doc: import('./index.js').NativeDocument) => Promise<unknown>>} prototype
+ * @param {Record<S, (doc: import('./index.js').NativeDocument, ...options: unknown[]) => Promise<unknown>>} prototype
  * @param {{ [Symbol.hasInstance](value: unknown): boolean }} Receiver
  * @param {typeof import('./index.js').NativeDocument} NativeDocument
  * @param {S[]} searches
@@ -251,14 +251,14 @@ function guardSearches(prototype, Receiver, NativeDocument, searches) {
   for (const name of searches) {
     const search = prototype[name];
     if (typeof search !== 'function') throw new TypeError(`Expected a native ${name} method`);
-    /** @this {object} @param {import('./index.js').NativeDocument} doc */
-    prototype[name] = function(doc) {
+    /** @this {object} @param {import('./index.js').NativeDocument} doc @param {unknown[]} options */
+    prototype[name] = function(doc, ...options) {
       if (!(this instanceof Receiver)) throw new TypeError('Expected a matcher receiver');
       if (!(doc instanceof NativeDocument)) throw new TypeError('Expected a NativeDocument');
       if (inputLimits && doc.utf16Length > inputLimits.maxTextLength) return tooLarge('Document exceeds maxTextLength (UTF-16 units)');
       if (scheduler.full()) return busy();
       pending.set(this, (pending.get(this) ?? 0) + 1);
-      return scheduler.submit(() => search.call(this, doc)).finally(() => {
+      return scheduler.submit(() => search.call(this, doc, ...options)).finally(() => {
         const count = (pending.get(this) ?? 1) - 1;
         if (count) pending.set(this, count);
         else pending.delete(this);

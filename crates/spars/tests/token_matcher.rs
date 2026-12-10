@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use spars::{Doc, Greedy, Span, Token, TokenMatch, TokenMatcher, TokenPattern, TokenRuleOptions};
+use spars::{
+    ByteOffset, CodePointOffset, Doc, Greedy, PatternItemIndex, Span, Token, TokenIndex,
+    TokenMatch, TokenMatchOptions, TokenMatcher, TokenPattern, TokenRuleOptions,
+};
 use std::collections::BTreeMap;
 mod support;
 
@@ -666,6 +669,147 @@ fn greedy_fixture() -> Fixture<GreedyCase> {
         registered(|rule| matches!(rule.greedy, Some(RecordedGreedy::Longest))),
         2094
     );
+    fixture
+}
+#[test]
+fn official_alignments_name_the_pattern_item_of_every_matched_token() {
+    let mut options = TokenMatchOptions::default();
+    options.alignments = true;
+    for case in alignment_fixture().cases {
+        let doc = document(&case);
+        let mut matcher = TokenMatcher::new();
+        for rule in &case.rules {
+            register(&mut matcher, rule);
+        }
+        assert_same_matches(
+            &format!("{}: {:?}", case.id, case.text),
+            &matcher.find_matches_with(&doc, options.clone()).unwrap(),
+            &case.expected,
+        );
+    }
+}
+#[test]
+fn official_alignment_cases_without_alignments_return_the_same_matches() {
+    for case in alignment_fixture().cases {
+        let doc = document(&case);
+        let mut matcher = TokenMatcher::new();
+        for rule in &case.rules {
+            register(&mut matcher, rule);
+        }
+        let without: Vec<TokenMatch> = case
+            .expected
+            .iter()
+            .cloned()
+            .map(|mut found| {
+                found.alignments = None;
+                found
+            })
+            .collect();
+        assert_same_matches(
+            &format!("{}: {:?}", case.id, case.text),
+            &matcher.find_matches(&doc).unwrap(),
+            &without,
+        );
+    }
+}
+#[test]
+fn alignments_stay_exact_on_documents_long_enough_to_reclaim_path_records() {
+    // 30,000 filler words, `first`, `second`, 9,997 more, `last`: 40,000 tokens. Rule `D` records
+    // a run at every `w0` and drops it a token later, so records die before and after rule `R`
+    // records its own; and at every token after `second`, `R`'s path leaving the `*` for the
+    // single `{}` records a run that dies a token later. `R`'s surviving path closes two runs,
+    // one for `first` and one for `second` linked to it, and the search frees records many
+    // times, moving both and the link between them, before the match at the end reads them.
+    let (before, middle) = (30_000, 9_997);
+    let filler = |i: usize| format!("w{}", i % 7);
+    let mut words: Vec<String> = (0..before).map(filler).collect();
+    words.extend(["first".to_owned(), "second".to_owned()]);
+    words.extend((0..middle).map(filler));
+    words.push("last".to_owned());
+    let mut tokens = Vec::with_capacity(words.len());
+    let (mut byte, mut code_point) = (0, 0);
+    for (index, word) in words.iter().enumerate() {
+        let mut token = Token::new(
+            ByteOffset(byte),
+            ByteOffset(byte + word.len()),
+            CodePointOffset(code_point),
+            word.clone(),
+        );
+        token.whitespace = index + 1 < words.len();
+        tokens.push(token);
+        byte += word.len() + 1;
+        code_point += word.chars().count() + 1;
+    }
+    let text = words.join(" ");
+    let doc = Doc::from_json(
+        &serde_json::to_string(&Snapshot {
+            format_version: 1,
+            document: Storage {
+                text: &text,
+                tokens: &tokens,
+                sentences: &[],
+                entities: Vec::new(),
+                noun_chunks: &[],
+            },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let pattern: TokenPattern = serde_json::from_value(serde_json::json!({"tokens": [
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "first"}}], "repetition": {"kind": "once"}},
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "second"}}], "repetition": {"kind": "once"}},
+        {"constraints": [], "repetition": {"kind": "zero_or_more"}},
+        {"constraints": [], "repetition": {"kind": "once"}},
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "last"}}], "repetition": {"kind": "once"}}
+    ]}))
+    .unwrap();
+    let dying: TokenPattern = serde_json::from_value(serde_json::json!({"tokens": [
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "w0"}}], "repetition": {"kind": "once"}},
+        {"constraints": [], "repetition": {"kind": "once"}},
+        {"constraints": [{"attribute": "text", "predicate": {"kind": "equals", "value": "absent"}}], "repetition": {"kind": "once"}}
+    ]}))
+    .unwrap();
+    let mut matcher = TokenMatcher::new();
+    matcher.add("D", vec![dying]).unwrap();
+    matcher.add("R", vec![pattern]).unwrap();
+    let mut options = TokenMatchOptions::default();
+    options.alignments = true;
+
+    // `D` never matches. Only one `R` path reaches `last`: the `{}` takes the token before it and the `*` every
+    // token between `second` and that one.
+    let mut expected = vec![PatternItemIndex(0), PatternItemIndex(1)];
+    expected.extend(std::iter::repeat_n(PatternItemIndex(2), middle - 1));
+    expected.extend([PatternItemIndex(3), PatternItemIndex(4)]);
+    let found = matcher.find_matches_with(&doc, options).unwrap();
+    assert_eq!(words.len(), 40_000);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].start, found[0].end),
+        (TokenIndex(before), TokenIndex(words.len()))
+    );
+    assert_eq!(found[0].alignments.as_deref(), Some(expected.as_slice()));
+}
+fn alignment_fixture() -> Fixture {
+    let fixture: Fixture = serde_json::from_slice(
+        &std::fs::read("../../fixtures/token-match-alignments-v1.expected.json").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fixture.versions["spacy"], "3.8.14");
+    assert_eq!(fixture.versions["thinc"], "8.3.13");
+    let total = |count: fn(&Case) -> usize| fixture.cases.iter().map(count).sum::<usize>();
+    assert_eq!(fixture.cases.len(), 121);
+    assert_eq!(total(|case| case.tokens.len()), 459);
+    assert_eq!(total(|case| case.rules.len()), 5911);
+    assert_eq!(total(|case| case.expected.len()), 8135);
+    for case in &fixture.cases {
+        for found in &case.expected {
+            let alignments = found
+                .alignments
+                .as_ref()
+                .expect("every recorded match has alignments");
+            assert_eq!(alignments.len(), found.end.0 - found.start.0, "{}", case.id);
+        }
+    }
     fixture
 }
 /// Fail with the first position where the two lists differ, since a case can hold hundreds of

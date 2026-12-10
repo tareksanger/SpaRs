@@ -399,6 +399,56 @@ test('TokenMatcher greedy option follows spaCy Matcher.add', async () => {
   assert.equal(fresh.size, 0);
 });
 
+test('TokenMatcher alignments match the frozen official suite', async () => {
+  // Expected values come from spaCy 3.8.14 `matcher(doc, with_alignments=True)`; see
+  // fixtures/README.md for the cases.
+  const fixture = record(JSON.parse(readFileSync(new URL('../../../fixtures/token-match-alignments-v1.expected.json', import.meta.url), 'utf8')));
+  const items = array(fixture.cases).map(record);
+  assert.equal(items.length, 121);
+  let matchCount = 0;
+  for (const item of items) {
+    const matcher = new TokenMatcher();
+    const doc = NativeDocument.fromSnapshot(JSON.stringify({ format_version: 1, document: { ...item, entities: entitiesFromTags(referenceTokens(item.tokens)) } }));
+    for (const raw of array(item.rules)) {
+      const rule = record(raw);
+      addRecorded(matcher, string(rule.name), array(rule.patterns).map(pattern), recordedOptions(rule));
+    }
+    const expected = array(item.expected).map(value => {
+      const match = record(value);
+      return { rule: string(match.rule), start: number(match.start), end: number(match.end), alignments: array(match.alignments).map(number) };
+    });
+    matchCount += expected.length;
+    assert.deepEqual(await matcher.findMatches(doc, { alignments: true }), expected, string(item.id));
+    // Without the option the same matches come back, without the `alignments` key.
+    assert.deepEqual(await matcher.findMatches(doc), expected.map(({ rule, start, end }) => ({ rule, start, end })), string(item.id));
+  }
+  assert.equal(matchCount, 8135);
+});
+
+test('TokenMatcher findMatches options leave alignments out unless requested and reject invalid options through the promise', async () => {
+  const matcher = new TokenMatcher();
+  matcher.add('r', [wildcard({ kind: 'one_or_more' })]);
+  const doc = plainDoc('ab');
+  const search = (options: unknown): Promise<unknown> => Reflect.apply(matcher.findMatches, matcher, [doc, options]);
+  for (const options of [undefined, null, {}, { alignments: false }, { alignments: null }, { alignments: undefined }]) {
+    const found = array(await search(options));
+    assert.equal(found.length, 3, JSON.stringify(options));
+    for (const match of found) assert.equal(Object.hasOwn(record(match), 'alignments'), false, JSON.stringify(options));
+  }
+  assert.deepEqual(await matcher.findMatches(doc, { alignments: true }), [
+    { rule: 'r', start: 0, end: 1, alignments: [0] },
+    { rule: 'r', start: 0, end: 2, alignments: [0, 0] },
+    { rule: 'r', start: 1, end: 2, alignments: [0] },
+  ]);
+  for (const options of [{ alignments: 1 }, { alignments: 'true' }, { as_spans: true }, { alignments: true, with_alignments: true }, [], true, 1]) {
+    // The call returns a promise that rejects; it does not throw before returning.
+    let pending: Promise<unknown> | undefined;
+    assert.doesNotThrow(() => { pending = search(options); }, JSON.stringify(options));
+    assert.ok(pending instanceof Promise, JSON.stringify(options));
+    await assert.rejects(pending, hasCode('InvalidArg'), JSON.stringify(options));
+  }
+});
+
 test('TokenMatcher rejects malformed patterns atomically and reports unavailable annotations', async () => {
   const matcher = new TokenMatcher();
   const repeated = (repetition: unknown): unknown => ({ tokens: [{ constraints: [], repetition }] });
