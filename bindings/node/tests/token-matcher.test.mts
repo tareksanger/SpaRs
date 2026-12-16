@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { loadModel, NativeDocument, TokenMatcher } from '../index.js';
+import { configureExecution, configureInputLimits, loadModel, NativeDocument, TokenMatcher } from '../index.js';
+import { installMatcher } from '../execution.cjs';
 import { entitiesFromTags, modelPath, referenceTokens } from './fixtures.mts';
 import type { Greedy, TokenPattern, TokenConstraint, TokenRepetition, TokenRuleOptions } from '../index.js';
 import { GREEDY, member, recordedConstraint, repetition } from './vocabulary.mts';
@@ -397,6 +398,113 @@ test('TokenMatcher greedy option follows spaCy Matcher.add', async () => {
     assert.throws(() => addMalformed(fresh, 'r', [run], options), hasCode('InvalidArg'), String(options));
   }
   assert.equal(fresh.size, 0);
+});
+
+test('TokenMatcher alignments match the frozen official suite', async () => {
+  // Expected values come from spaCy 3.8.14 `matcher(doc, with_alignments=True)`; see
+  // fixtures/README.md for the cases.
+  const fixture = record(JSON.parse(readFileSync(new URL('../../../fixtures/token-match-alignments-v1.expected.json', import.meta.url), 'utf8')));
+  const items = array(fixture.cases).map(record);
+  assert.equal(items.length, 121);
+  let matchCount = 0;
+  for (const item of items) {
+    const matcher = new TokenMatcher();
+    const doc = NativeDocument.fromSnapshot(JSON.stringify({ format_version: 1, document: { ...item, entities: entitiesFromTags(referenceTokens(item.tokens)) } }));
+    for (const raw of array(item.rules)) {
+      const rule = record(raw);
+      addRecorded(matcher, string(rule.name), array(rule.patterns).map(pattern), recordedOptions(rule));
+    }
+    const expected = array(item.expected).map(value => {
+      const match = record(value);
+      return { rule: string(match.rule), start: number(match.start), end: number(match.end), alignments: array(match.alignments).map(number) };
+    });
+    matchCount += expected.length;
+    assert.deepEqual(await matcher.findMatches(doc, { alignments: true }), expected, string(item.id));
+    // Without the option the same matches come back, without the `alignments` key.
+    assert.deepEqual(await matcher.findMatches(doc), expected.map(({ rule, start, end }) => ({ rule, start, end })), string(item.id));
+  }
+  assert.equal(matchCount, 8135);
+});
+
+test('TokenMatcher findMatches options leave alignments out unless requested and reject invalid options through the promise', async () => {
+  const matcher = new TokenMatcher();
+  matcher.add('r', [wildcard({ kind: 'one_or_more' })]);
+  const doc = plainDoc('ab');
+  const search = (options: unknown): Promise<unknown> => Reflect.apply(matcher.findMatches, matcher, [doc, options]);
+  for (const options of [undefined, null, {}, { alignments: false }, { alignments: null }, { alignments: undefined }]) {
+    const found = array(await search(options));
+    assert.equal(found.length, 3, JSON.stringify(options));
+    for (const match of found) assert.equal(Object.hasOwn(record(match), 'alignments'), false, JSON.stringify(options));
+  }
+  assert.deepEqual(await matcher.findMatches(doc, { alignments: true }), [
+    { rule: 'r', start: 0, end: 1, alignments: [0] },
+    { rule: 'r', start: 0, end: 2, alignments: [0, 0] },
+    { rule: 'r', start: 1, end: 2, alignments: [0] },
+  ]);
+  for (const options of [{ alignments: 1 }, { alignments: 'true' }, { as_spans: true }, { alignments: true, with_alignments: true }, [], true, 1]) {
+    // The call returns a promise that rejects; it does not throw before returning.
+    let pending: Promise<unknown> | undefined;
+    assert.doesNotThrow(() => { pending = search(options); }, JSON.stringify(options));
+    assert.ok(pending instanceof Promise, JSON.stringify(options));
+    await assert.rejects(pending, hasCode('InvalidArg'), JSON.stringify(options));
+  }
+});
+
+test('TokenMatcher findMatches checks options when called, before admission to the queue', async () => {
+  const matcher = new TokenMatcher();
+  matcher.add('r', [wildcard({ kind: 'one_or_more' })]);
+  const doc = plainDoc('ab');
+  const search = (options: unknown): Promise<unknown> => Reflect.apply(matcher.findMatches, matcher, [doc, options]);
+  // The receiver and document are checked first and throw; the options are checked next.
+  assert.throws(() => Reflect.apply(matcher.findMatches, {}, [doc, { alignments: 1 }]), TypeError);
+  assert.throws(() => Reflect.apply(matcher.findMatches, matcher, [{}, { alignments: 1 }]), TypeError);
+  configureInputLimits({ maxTextLength: 1, maxBatchSize: 1, maxBatchTextLength: 1 });
+  try {
+    await assert.rejects(search({ alignments: 1 }), hasCode('InvalidArg'));
+    await assert.rejects(search({ alignments: true }), hasCode('SPARS_INPUT_LIMIT'));
+  } finally { configureInputLimits(null); }
+
+  configureExecution({ maxActive: 1, maxQueued: 0 });
+  const active = matcher.findMatches(doc);
+  try {
+    // The queue is full, but invalid options are still reported as invalid.
+    await assert.rejects(search({ alignments: 1 }), hasCode('InvalidArg'));
+    await assert.rejects(search({ alignments: true }), hasCode('SPARS_BUSY'));
+  } finally { await active; configureExecution(null); }
+
+  configureExecution({ maxActive: 1, maxQueued: 1 });
+  const running = matcher.findMatches(doc);
+  const options = { alignments: true };
+  const queued = matcher.findMatches(doc, options);
+  try {
+    // A queued search keeps the options it was called with.
+    Object.assign(options, { alignments: 'changed after the call' });
+    assert.deepEqual((await queued).map(match => match.alignments), [[0], [0, 0], [0]]);
+  } finally { await running; configureExecution(null); }
+});
+
+test('a native TokenMatcher without the options check fails before any method is wrapped', () => {
+  class LegacyTokenMatcher {
+    add(): void { throw new Error('must not execute'); }
+    remove(): void { throw new Error('must not execute'); }
+    findMatches(): Promise<never> { throw new Error('must not execute'); }
+  }
+  // A method inherited from elsewhere is not the addon's own check.
+  class InheritedCheck { checkFindMatchesOptions(): object { return {}; } }
+  class LegacyWithInheritedCheck extends InheritedCheck {
+    add(): void { throw new Error('must not execute'); }
+    remove(): void { throw new Error('must not execute'); }
+    findMatches(): Promise<never> { throw new Error('must not execute'); }
+  }
+  for (const Legacy of [LegacyTokenMatcher, LegacyWithInheritedCheck]) {
+    const descriptors = Object.getOwnPropertyDescriptors(Legacy.prototype);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.throws(() => Reflect.apply(installMatcher, undefined, [Legacy, NativeDocument, 'token']), {
+        code: 'SPARS_NATIVE_INCOMPATIBLE', message: /NAPI_RS_NATIVE_LIBRARY_PATH/,
+      }, Legacy.name);
+      assert.deepEqual(Object.getOwnPropertyDescriptors(Legacy.prototype), descriptors, Legacy.name);
+    }
+  }
 });
 
 test('TokenMatcher rejects malformed patterns atomically and reports unavailable annotations', async () => {

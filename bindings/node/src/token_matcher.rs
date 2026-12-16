@@ -38,6 +38,13 @@ pub struct TokenMatch {
     pub start: u32,
     #[napi(ts_type = "import('./units.js').TokenIndex")]
     pub end: u32,
+    /// Present only when the call passed `{ alignments: true }`: entry `i` is the index in the
+    /// matching pattern's `tokens` of the item that consumed token `start + i`, like spaCy's
+    /// `with_alignments=True`, so the array has `end - start` entries. A `range` item is one index
+    /// however many tokens it takes. The match does not say which of the rule's patterns matched;
+    /// for a rule with several patterns, the first pattern found for this span is used.
+    #[napi(ts_type = "Array<import('./units.js').PatternItemIndex>")]
+    pub alignments: Option<Vec<u32>>,
 }
 
 fn bound(value: f64) -> errors::Result<usize> {
@@ -138,8 +145,32 @@ fn greedy(name: &str) -> errors::Result<spars::Greedy> {
     }
 }
 
-/// Read the `options` argument of `TokenMatcher.add`; omitted, `undefined` and `null` give the
-/// defaults.
+/// Read the `options` argument of `TokenMatcher.findMatches`; omitted, `undefined` and `null`
+/// give the defaults.
+fn match_options(options: Option<Object>) -> Result<spars::TokenMatchOptions> {
+    let mut native = spars::TokenMatchOptions::default();
+    let Some(options) = options else {
+        return Ok(native);
+    };
+    known_fields(&options, "TokenMatcher search option", &["alignments"])?;
+    native.alignments = options
+        .get_named_property::<Option<bool>>("alignments")?
+        .unwrap_or(false);
+    Ok(native)
+}
+
+/// The values `match_options` read, as a new object handed back to JavaScript, so that a queued
+/// search runs with the options it was called with even if the caller's object changes while it
+/// waits.
+fn checked_options_object(
+    env: &Env,
+    options: &spars::TokenMatchOptions,
+) -> Result<Object<'static>> {
+    let mut object = Object::new(env)?;
+    object.set_named_property("alignments", options.alignments)?;
+    Ok(object)
+}
+
 fn rule_options(env: Env, options: Option<Object>) -> Result<spars::TokenRuleOptions> {
     let mut native = spars::TokenRuleOptions::default();
     let Some(options) = options else {
@@ -236,6 +267,18 @@ impl TokenMatcher {
             .remove(&rule)
             .map_err(|error| errors::BindingError::from(error).into_napi(env))
     }
+    /// Checks `findMatches` options as `findMatches` does and returns the values read. The search
+    /// wrapper in `execution.cjs` calls it before input limits and admission to the queue, so
+    /// invalid options reject with `InvalidArg` even when the queue is full. Not part of the
+    /// declared API.
+    #[napi(strict, skip_typescript)]
+    pub fn check_find_matches_options(
+        &self,
+        env: Env,
+        options: Option<Object>,
+    ) -> Result<Object<'static>> {
+        checked_options_object(&env, &match_options(options)?)
+    }
     /// Matches, found on Node's worker pool, each rule, start and end once, in spaCy `Matcher`
     /// order rather than sorted by `start`: every match, overlapping ones included, of each rule
     /// without `greedy`. A rule added with `greedy` reports only matches that share no token with
@@ -250,12 +293,29 @@ impl TokenMatcher {
     /// condition compares `morphology` and the document's morphology is not in spaCy's canonical
     /// order, and with `SPARS_BUSY` or `SPARS_INPUT_LIMIT` under `configureExecution` and
     /// `configureInputLimits`.
-    #[napi(strict, ts_return_type = "Promise<Array<TokenMatch>>")]
-    pub fn find_matches(&self, doc: &NativeDocument) -> AsyncTask<TokenMatchTask> {
-        AsyncTask::new(TokenMatchTask {
+    ///
+    /// `options.alignments: true` adds `alignments` to every match, like spaCy's `with_alignments`
+    /// (see `TokenMatchOptions`); omitted, `undefined` or `null` options use the defaults. Options
+    /// that are not an object, an unknown option, or an `alignments` that is not a boolean make the
+    /// promise reject with `InvalidArg`, before `SPARS_INPUT_LIMIT` and `SPARS_BUSY` are
+    /// considered; nothing is thrown synchronously. The option values are read when `findMatches` is called, so later changes to
+    /// the object do not affect a queued search.
+    #[napi(
+        strict,
+        ts_generic_types = "const Options extends TokenMatchOptions | undefined | null = undefined",
+        ts_args_type = "doc: NativeDocument, options?: Options",
+        ts_return_type = "Promise<Array<TokenMatchFor<Options>>>"
+    )]
+    pub fn find_matches(
+        &self,
+        doc: &NativeDocument,
+        options: Option<Object>,
+    ) -> Result<AsyncTask<TokenMatchTask>> {
+        Ok(AsyncTask::new(TokenMatchTask {
             matcher: Arc::clone(&self.inner),
             doc: Arc::clone(&doc.inner),
-        })
+            options: match_options(options)?,
+        }))
     }
 }
 impl Default for TokenMatcher {
@@ -266,6 +326,7 @@ impl Default for TokenMatcher {
 pub struct TokenMatchTask {
     matcher: Arc<spars::TokenMatcher>,
     doc: Arc<spars::Doc>,
+    options: spars::TokenMatchOptions,
 }
 #[napi]
 impl Task for TokenMatchTask {
@@ -274,7 +335,7 @@ impl Task for TokenMatchTask {
     fn compute(&mut self) -> Result<Self::Output> {
         Ok(self
             .matcher
-            .find_matches(&self.doc)
+            .find_matches_with(&self.doc, self.options.clone())
             .map_err(Into::into)
             .and_then(|matches| {
                 matches
@@ -284,6 +345,15 @@ impl Task for TokenMatchTask {
                             rule: matched.rule,
                             start: errors::number(matched.start.0)?,
                             end: errors::number(matched.end.0)?,
+                            alignments: matched
+                                .alignments
+                                .map(|items| {
+                                    items
+                                        .into_iter()
+                                        .map(|item| errors::number(item.0))
+                                        .collect::<errors::Result<Vec<u32>>>()
+                                })
+                                .transpose()?,
                         })
                     })
                     .collect()

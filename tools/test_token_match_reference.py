@@ -15,11 +15,12 @@ import token_match_reference
 from dependency_match_reference import FLAG_WORDS, LOWER_VALUES, LOWER_WORDS, Constraint, Equals, Membership, Versions
 from json_types import JsonValue, json_array, json_int, json_object, json_string, parse_json
 from token_match_reference import (
-    Case, Fixture, Greedy, Item, Pattern, Range, Repetition, branching_rules, exhaustive_rules, flag, flag_rules, greedy_interaction_rules,
-    greedy_sequence_rules, lower, lower_rules, official, word, write_fixture,
+    UPSTREAM_GREEDY_LONGEST_ALIGNMENTS, UPSTREAM_NON_GREEDY_ALIGNMENTS, Case, Fixture, Greedy, Item, Pattern, Range, Repetition, branching_rules, exhaustive_rules, flag, flag_rules, greedy_interaction_rules,
+    greedy_sequence_rules, lower, lower_rules, official, upstream_pattern, word, write_fixture,
 )
 
 GREEDY_FIXTURE = Path(__file__).resolve().parent.parent / 'fixtures/token-match-greedy-v1.expected.json'
+ALIGNMENT_FIXTURE = Path(__file__).resolve().parent.parent / 'fixtures/token-match-alignments-v1.expected.json'
 
 type Span = tuple[int, int]
 type NamedSpan = tuple[str, int, int]
@@ -118,6 +119,67 @@ def recorded_greedy_cases() -> list[RecordedCase]:
             recorded_spans(case['expected']), recorded_spans(case['unfiltered']),
         ))
     return cases
+
+
+@dataclass(frozen=True)
+class RecordedAlignment:
+    rule: str
+    start: int
+    end: int
+    alignments: list[int]
+
+
+@dataclass(frozen=True)
+class RecordedAlignmentCase:
+    """A case of the alignment fixture. `patterns` lists, per rule name, the patterns of every
+    registration of that name; it is `None` for cases whose conditions this module cannot
+    evaluate."""
+    id: str
+    tokens: list[RecordedToken]
+    patterns: dict[str, list[list[RecordedItem]]] | None
+    expected: list[RecordedAlignment]
+
+
+def recorded_alignment_cases() -> list[RecordedAlignmentCase]:
+    cases: list[RecordedAlignmentCase] = []
+    for value in json_array(json_object(parse_json(ALIGNMENT_FIXTURE.read_text()))['cases']):
+        case = json_object(value)
+        case_id = json_string(case['id'])
+        text = json_string(case['text']).encode()
+        tokens = [json_object(token) for token in json_array(case['tokens'])]
+        patterns: dict[str, list[list[RecordedItem]]] | None = None
+        # The pipeline cases use lemma, morphology and set conditions.
+        if not case_id.startswith('pipeline-'):
+            patterns = {}
+            for rule in json_array(case['rules']):
+                registration = json_object(rule)
+                patterns.setdefault(json_string(registration['name']), []).extend(
+                    [recorded_item(item) for item in json_array(json_object(pattern)['tokens'])]
+                    for pattern in json_array(registration['patterns']))
+        expected = [json_object(match) for match in json_array(case['expected'])]
+        cases.append(RecordedAlignmentCase(
+            case_id,
+            [RecordedToken(text[json_int(token['start']):json_int(token['end'])].decode(), json_string(token['pos'])) for token in tokens],
+            patterns,
+            [RecordedAlignment(json_string(match['rule']), json_int(match['start']), json_int(match['end']),
+                               [json_int(index) for index in json_array(match['alignments'])]) for match in expected],
+        ))
+    return cases
+
+
+def accepts(item: RecordedItem, token: RecordedToken) -> bool:
+    return all(token.value(attribute) == required for attribute, required in item.conditions) != item.negated
+
+
+def is_path(items: list[RecordedItem], tokens: list[RecordedToken], alignments: list[int]) -> bool:
+    """Whether `alignments` assigns each token to an item that accepts it, in pattern order, with
+    each item consuming as many tokens as its repetition allows."""
+    if any(later < earlier for earlier, later in zip(alignments, alignments[1:])):
+        return False
+    if any(index >= len(items) or not accepts(items[index], token) for index, token in zip(alignments, tokens)):
+        return False
+    counts = [alignments.count(index) for index in range(len(items))]
+    return all(item.minimum <= count and (item.maximum is None or count <= item.maximum) for item, count in zip(items, counts))
 
 
 def span_ends(items: list[RecordedItem], tokens: list[RecordedToken], index: int, position: int) -> set[int]:
@@ -290,7 +352,7 @@ class TokenReferenceTests(unittest.TestCase):
                     patch.object(token_match_reference, 'write_fixture') as write, patch('builtins.print'):
                 with patch('sys.argv', ['token_match_reference.py', '--lower', str(output)]):
                     token_match_reference.main()
-                generate.assert_called_once_with(False, False, True, False, False, False, False, False)
+                generate.assert_called_once_with(False, False, True, False, False, False, False, False, False)
                 write.assert_called_once()
                 with patch('sys.argv', ['token_match_reference.py', '--lower', '--exhaustive', str(output)]):
                     with self.assertRaises(SystemExit):
@@ -298,23 +360,30 @@ class TokenReferenceTests(unittest.TestCase):
                 generate.reset_mock()
                 with patch('sys.argv', ['token_match_reference.py', '--flags', str(output)]):
                     token_match_reference.main()
-                generate.assert_called_once_with(False, False, False, True, False, False, False, False)
+                generate.assert_called_once_with(False, False, False, True, False, False, False, False, False)
                 generate.reset_mock()
                 with patch('sys.argv', ['token_match_reference.py', '--length', str(output)]):
                     token_match_reference.main()
-                generate.assert_called_once_with(False, False, False, False, True, False, False, False)
+                generate.assert_called_once_with(False, False, False, False, True, False, False, False, False)
                 generate.reset_mock()
                 with patch('sys.argv', ['token_match_reference.py', '--more-flags', str(output)]):
                     token_match_reference.main()
-                generate.assert_called_once_with(False, False, False, False, False, True, False, False)
+                generate.assert_called_once_with(False, False, False, False, False, True, False, False, False)
                 generate.reset_mock()
                 with patch('sys.argv', ['token_match_reference.py', '--sets', str(output)]):
                     token_match_reference.main()
-                generate.assert_called_once_with(False, False, False, False, False, False, True, False)
+                generate.assert_called_once_with(False, False, False, False, False, False, True, False, False)
                 generate.reset_mock()
                 with patch('sys.argv', ['token_match_reference.py', '--greedy', str(output)]):
                     token_match_reference.main()
-                generate.assert_called_once_with(False, False, False, False, False, False, False, True)
+                generate.assert_called_once_with(False, False, False, False, False, False, False, True, False)
+                generate.reset_mock()
+                with patch('sys.argv', ['token_match_reference.py', '--alignments', str(output)]):
+                    token_match_reference.main()
+                generate.assert_called_once_with(False, False, False, False, False, False, False, False, True)
+                with patch('sys.argv', ['token_match_reference.py', '--alignments', '--greedy', str(output)]):
+                    with self.assertRaises(SystemExit):
+                        token_match_reference.main()
                 with patch('sys.argv', ['token_match_reference.py', '--flags', '--lower', str(output)]):
                     with self.assertRaises(SystemExit):
                         token_match_reference.main()
@@ -442,6 +511,48 @@ class TokenReferenceTests(unittest.TestCase):
                          {'filter_then_none', 'none_then_filter', 'first_then_longest', 'longest_then_first',
                           'empty_sets_filter', 'empty_clears_filter', 'three_registrations'})
         self.assertEqual({rule.greedy for rule in interactions}, {None, *Greedy})
+
+    def test_upstream_notation_reads_every_operator_of_spacys_alignment_tests(self) -> None:
+        self.assertEqual(upstream_pattern('a b+ c* d? a{2,} a{,3} a{2} a{2,3}'), Pattern([
+            word('a'), word('b', Repetition('one_or_more')), word('c', Repetition('zero_or_more')),
+            word('d', Repetition('optional')), word('a', Range(2, None)), word('a', Range(0, 3)),
+            word('a', Range(2, 2)), word('a', Range(2, 3)),
+        ]))
+        with self.assertRaises(ValueError):
+            upstream_pattern('a!')
+
+    def test_frozen_alignment_suite_agrees_with_spacys_own_alignment_tests(self) -> None:
+        cases = {case.id: case for case in recorded_alignment_cases()}
+        for index, (_, notation, accepted) in enumerate(UPSTREAM_NON_GREEDY_ALIGNMENTS):
+            found = cases[f'upstream-non-greedy-{index}'].expected
+            self.assertTrue(found, notation)
+            for match in found:
+                self.assertIn(match.alignments, accepted, notation)
+        for index, (_, notation, first) in enumerate(UPSTREAM_GREEDY_LONGEST_ALIGNMENTS):
+            self.assertEqual(cases[f'upstream-greedy-longest-{index}'].expected[0].alignments, first, notation)
+
+    def test_frozen_alignment_suite_counts(self) -> None:
+        cases = recorded_alignment_cases()
+        self.assertEqual(len(cases), 121)
+        self.assertEqual(sum(len(case.tokens) for case in cases), 459)
+        self.assertEqual(sum(len(case.expected) for case in cases), 8135)
+        for case_id in ('binary-empty', 'rules-empty', 'pipeline-empty'):
+            self.assertEqual(next(case for case in cases if case.id == case_id).expected, [])
+
+    def test_frozen_alignments_describe_a_path_through_a_pattern_of_the_rule(self) -> None:
+        """Independent of spaCy: every recorded alignment assigns the match's tokens to the items
+        of one of the rule's patterns, in order, within each item's repetition limits."""
+        checked = 0
+        for case in recorded_alignment_cases():
+            for match in case.expected:
+                self.assertEqual(len(match.alignments), match.end - match.start, case.id)
+                if case.patterns is None:
+                    continue
+                tokens = case.tokens[match.start:match.end]
+                self.assertTrue(any(is_path(items, tokens, match.alignments) for items in case.patterns[match.rule]),
+                                f'{case.id}: {match}')
+                checked += 1
+        self.assertGreater(checked, 7000)
 
     def test_generator_refuses_a_runtime_other_than_the_pinned_one(self) -> None:
         with patch.object(token_match_reference.spacy, '__version__', '3.8.13'), \

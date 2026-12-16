@@ -130,6 +130,13 @@ function configureExecution(options) { scheduler.configure(options); }
 /** @type {WeakSet<object>} */
 const installed = new WeakSet();
 
+/** The error for a native addon that lacks a method or accessor this wrapper needs. */
+function nativeIncompatible() {
+  return Object.assign(new Error('Native addon is incompatible with this @spars/node wrapper. Reinstall matching package versions and remove or update NAPI_RS_NATIVE_LIBRARY_PATH.'), {
+    code: 'SPARS_NATIVE_INCOMPATIBLE',
+  });
+}
+
 /** @param {unknown} stage */
 function validateStage(stage) {
   if (stage != null && (typeof stage !== 'string' || !['Tokenizer', 'Tagger', 'Parser', 'AttributeRuler', 'Lemmatizer', 'Ner'].includes(stage))) {
@@ -146,11 +153,7 @@ function install(binding) {
   // Validate every required accessor before changing any native method or descriptor.
   for (const name of ['maxLength', 'batchSize']) {
     const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
-    if (typeof descriptor?.get !== 'function' || typeof descriptor?.set !== 'function') {
-      throw Object.assign(new Error('Native addon is incompatible with this @spars/node wrapper. Reinstall matching package versions and remove or update NAPI_RS_NATIVE_LIBRARY_PATH.'), {
-        code: 'SPARS_NATIVE_INCOMPATIBLE',
-      });
-    }
+    if (typeof descriptor?.get !== 'function' || typeof descriptor?.set !== 'function') throw nativeIncompatible();
   }
   installed.add(prototype);
   // Freeze pipeline settings during submitted work, including JS-queued jobs.
@@ -236,29 +239,58 @@ function install(binding) {
 }
 
 /**
+ * A native method that checks a search's options, throwing on invalid ones, and returns the values
+ * the search runs with.
+ * @typedef {(this: object, ...options: unknown[]) => object} OptionCheck
+ */
+
+/**
+ * The prototype's own method `name`, the way the native addon defines it, or `undefined`.
+ * Inherited properties and accessors do not count, so an addon that lacks the method is detected.
+ * @param {object} prototype
+ * @param {string} name
+ * @returns {OptionCheck | undefined}
+ */
+function ownMethod(prototype, name) {
+  /** @type {unknown} */
+  const value = Object.getOwnPropertyDescriptor(prototype, name)?.value;
+  return typeof value === 'function' ? /** @type {OptionCheck} */ (value) : undefined;
+}
+
+/**
  * Run document searches through the scheduler and count them per receiver, so rule changes can
- * be rejected while a search is queued or running.
+ * be rejected while a search is queued or running. A search with an entry in `optionChecks` has
+ * its options checked by that native function when it is called, before input limits and
+ * admission to the queue: invalid options reject the returned promise even when the queue is full,
+ * and the search runs with the values the check returned.
  * @template {string} S
- * @param {Record<S, (doc: import('./index.js').NativeDocument) => Promise<unknown>>} prototype
+ * @param {Record<S, (doc: import('./index.js').NativeDocument, ...options: unknown[]) => Promise<unknown>>} prototype
  * @param {{ [Symbol.hasInstance](value: unknown): boolean }} Receiver
  * @param {typeof import('./index.js').NativeDocument} NativeDocument
  * @param {S[]} searches
+ * @param {Partial<Record<S, OptionCheck>>} [optionChecks]
  * @returns {(receiver: object) => void} a check that throws SPARS_BUSY while searches are pending
  */
-function guardSearches(prototype, Receiver, NativeDocument, searches) {
+function guardSearches(prototype, Receiver, NativeDocument, searches, optionChecks = {}) {
   /** @type {WeakMap<object, number>} */
   const pending = new WeakMap();
   for (const name of searches) {
     const search = prototype[name];
     if (typeof search !== 'function') throw new TypeError(`Expected a native ${name} method`);
-    /** @this {object} @param {import('./index.js').NativeDocument} doc */
-    prototype[name] = function(doc) {
+    const check = optionChecks[name];
+    /** @this {object} @param {import('./index.js').NativeDocument} doc @param {unknown[]} options */
+    prototype[name] = function(doc, ...options) {
       if (!(this instanceof Receiver)) throw new TypeError('Expected a matcher receiver');
       if (!(doc instanceof NativeDocument)) throw new TypeError('Expected a NativeDocument');
+      /** @type {unknown[]} */
+      let checked = options;
+      if (check !== undefined) {
+        try { checked = [Reflect.apply(check, this, options)]; } catch (error) { return Promise.reject(error); }
+      }
       if (inputLimits && doc.utf16Length > inputLimits.maxTextLength) return tooLarge('Document exceeds maxTextLength (UTF-16 units)');
       if (scheduler.full()) return busy();
       pending.set(this, (pending.get(this) ?? 0) + 1);
-      return scheduler.submit(() => search.call(this, doc)).finally(() => {
+      return scheduler.submit(() => search.call(this, doc, ...checked)).finally(() => {
         const count = (pending.get(this) ?? 1) - 1;
         if (count) pending.set(this, count);
         else pending.delete(this);
@@ -281,10 +313,14 @@ function guardSearches(prototype, Receiver, NativeDocument, searches) {
 function installMatcher(Matcher, NativeDocument, kind) {
   const prototype = Matcher.prototype;
   if (installed.has(prototype)) return;
+  // `findMatches` options are checked by a native method; an older addon lacks it.
+  const checkOptions = kind === 'token' ? ownMethod(prototype, 'checkFindMatchesOptions') : undefined;
+  if (kind === 'token' && checkOptions === undefined) throw nativeIncompatible();
   installed.add(prototype);
   const add = prototype.add;
   const remove = prototype.remove;
-  const assertMutable = guardSearches(prototype, Matcher, NativeDocument, ['findMatches']);
+  const optionChecks = checkOptions === undefined ? {} : { findMatches: checkOptions };
+  const assertMutable = guardSearches(prototype, Matcher, NativeDocument, ['findMatches'], optionChecks);
   prototype.add = function(...args) {
     assertMutable(this);
     if (kind !== 'phrase') validatePatterns(args[1], kind);
