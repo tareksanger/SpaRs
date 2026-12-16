@@ -159,6 +159,18 @@ fn match_options(options: Option<Object>) -> Result<spars::TokenMatchOptions> {
     Ok(native)
 }
 
+/// The values `match_options` read, as a new object handed back to JavaScript, so that a queued
+/// search runs with the options it was called with even if the caller's object changes while it
+/// waits.
+fn checked_options_object(
+    env: &Env,
+    options: &spars::TokenMatchOptions,
+) -> Result<Object<'static>> {
+    let mut object = Object::new(env)?;
+    object.set_named_property("alignments", options.alignments)?;
+    Ok(object)
+}
+
 fn rule_options(env: Env, options: Option<Object>) -> Result<spars::TokenRuleOptions> {
     let mut native = spars::TokenRuleOptions::default();
     let Some(options) = options else {
@@ -255,6 +267,18 @@ impl TokenMatcher {
             .remove(&rule)
             .map_err(|error| errors::BindingError::from(error).into_napi(env))
     }
+    /// Checks `findMatches` options as `findMatches` does and returns the values read. The search
+    /// wrapper in `execution.cjs` calls it before input limits and admission to the queue, so
+    /// invalid options reject with `InvalidArg` even when the queue is full. Not part of the
+    /// declared API.
+    #[napi(strict, skip_typescript)]
+    pub fn check_find_matches_options(
+        &self,
+        env: Env,
+        options: Option<Object>,
+    ) -> Result<Object<'static>> {
+        checked_options_object(&env, &match_options(options)?)
+    }
     /// Matches, found on Node's worker pool, each rule, start and end once, in spaCy `Matcher`
     /// order rather than sorted by `start`: every match, overlapping ones included, of each rule
     /// without `greedy`. A rule added with `greedy` reports only matches that share no token with
@@ -273,7 +297,9 @@ impl TokenMatcher {
     /// `options.alignments: true` adds `alignments` to every match, like spaCy's `with_alignments`
     /// (see `TokenMatchOptions`); omitted, `undefined` or `null` options use the defaults. Options
     /// that are not an object, an unknown option, or an `alignments` that is not a boolean make the
-    /// promise reject with `InvalidArg`; nothing is thrown synchronously.
+    /// promise reject with `InvalidArg`, before `SPARS_INPUT_LIMIT` and `SPARS_BUSY` are
+    /// considered; nothing is thrown synchronously. The option values are read when `findMatches` is called, so later changes to
+    /// the object do not affect a queued search.
     #[napi(
         strict,
         ts_generic_types = "const Options extends TokenMatchOptions | undefined | null = undefined",

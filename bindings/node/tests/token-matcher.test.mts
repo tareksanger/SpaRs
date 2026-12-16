@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { loadModel, NativeDocument, TokenMatcher } from '../index.js';
+import { configureExecution, configureInputLimits, loadModel, NativeDocument, TokenMatcher } from '../index.js';
+import { installMatcher } from '../execution.cjs';
 import { entitiesFromTags, modelPath, referenceTokens } from './fixtures.mts';
 import type { Greedy, TokenPattern, TokenConstraint, TokenRepetition, TokenRuleOptions } from '../index.js';
 import { GREEDY, member, recordedConstraint, repetition } from './vocabulary.mts';
@@ -446,6 +447,63 @@ test('TokenMatcher findMatches options leave alignments out unless requested and
     assert.doesNotThrow(() => { pending = search(options); }, JSON.stringify(options));
     assert.ok(pending instanceof Promise, JSON.stringify(options));
     await assert.rejects(pending, hasCode('InvalidArg'), JSON.stringify(options));
+  }
+});
+
+test('TokenMatcher findMatches checks options when called, before admission to the queue', async () => {
+  const matcher = new TokenMatcher();
+  matcher.add('r', [wildcard({ kind: 'one_or_more' })]);
+  const doc = plainDoc('ab');
+  const search = (options: unknown): Promise<unknown> => Reflect.apply(matcher.findMatches, matcher, [doc, options]);
+  // The receiver and document are checked first and throw; the options are checked next.
+  assert.throws(() => Reflect.apply(matcher.findMatches, {}, [doc, { alignments: 1 }]), TypeError);
+  assert.throws(() => Reflect.apply(matcher.findMatches, matcher, [{}, { alignments: 1 }]), TypeError);
+  configureInputLimits({ maxTextLength: 1, maxBatchSize: 1, maxBatchTextLength: 1 });
+  try {
+    await assert.rejects(search({ alignments: 1 }), hasCode('InvalidArg'));
+    await assert.rejects(search({ alignments: true }), hasCode('SPARS_INPUT_LIMIT'));
+  } finally { configureInputLimits(null); }
+
+  configureExecution({ maxActive: 1, maxQueued: 0 });
+  const active = matcher.findMatches(doc);
+  try {
+    // The queue is full, but invalid options are still reported as invalid.
+    await assert.rejects(search({ alignments: 1 }), hasCode('InvalidArg'));
+    await assert.rejects(search({ alignments: true }), hasCode('SPARS_BUSY'));
+  } finally { await active; configureExecution(null); }
+
+  configureExecution({ maxActive: 1, maxQueued: 1 });
+  const running = matcher.findMatches(doc);
+  const options = { alignments: true };
+  const queued = matcher.findMatches(doc, options);
+  try {
+    // A queued search keeps the options it was called with.
+    Object.assign(options, { alignments: 'changed after the call' });
+    assert.deepEqual((await queued).map(match => match.alignments), [[0], [0, 0], [0]]);
+  } finally { await running; configureExecution(null); }
+});
+
+test('a native TokenMatcher without the options check fails before any method is wrapped', () => {
+  class LegacyTokenMatcher {
+    add(): void { throw new Error('must not execute'); }
+    remove(): void { throw new Error('must not execute'); }
+    findMatches(): Promise<never> { throw new Error('must not execute'); }
+  }
+  // A method inherited from elsewhere is not the addon's own check.
+  class InheritedCheck { checkFindMatchesOptions(): object { return {}; } }
+  class LegacyWithInheritedCheck extends InheritedCheck {
+    add(): void { throw new Error('must not execute'); }
+    remove(): void { throw new Error('must not execute'); }
+    findMatches(): Promise<never> { throw new Error('must not execute'); }
+  }
+  for (const Legacy of [LegacyTokenMatcher, LegacyWithInheritedCheck]) {
+    const descriptors = Object.getOwnPropertyDescriptors(Legacy.prototype);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.throws(() => Reflect.apply(installMatcher, undefined, [Legacy, NativeDocument, 'token']), {
+        code: 'SPARS_NATIVE_INCOMPATIBLE', message: /NAPI_RS_NATIVE_LIBRARY_PATH/,
+      }, Legacy.name);
+      assert.deepEqual(Object.getOwnPropertyDescriptors(Legacy.prototype), descriptors, Legacy.name);
+    }
   }
 });
 
