@@ -160,6 +160,31 @@ fn a_tokenizer_cache_tokenizes_like_the_model_it_came_from() {
 
 #[test]
 #[ignore = "requires official export; mandatory acceptance test"]
+fn a_tokenizer_cache_distinguishes_token_match_from_the_first_rule() {
+    let mut manifest = official_manifest();
+    let tokenizer = &mut manifest["tokenizer"];
+    tokenizer["infix"] = json!("-");
+    tokenizer["token_match"] = Value::Null;
+    tokenizer["rules"] = json!({
+        "a": [{"ORTH": "a"}],
+        "a-b c": [{"ORTH": "a-b c"}]
+    });
+    let load = |config: &Value| Model::load_bytes(&serde_json::to_vec(config).unwrap(), weights());
+    let cache = load(&manifest).unwrap().tokenizer_cache().unwrap();
+
+    manifest["tokenizer"]["token_match"] = json!("a");
+    manifest["tokenizer"]["rules"]
+        .as_object_mut()
+        .unwrap()
+        .remove("a");
+    let fresh = load(&manifest).unwrap();
+    assert_eq!(fresh.tokenize("a-b c").unwrap().tokens().len(), 1);
+    manifest["tokenizer"]["cache"] = serde_json::from_str(&cache).unwrap();
+    assert!(matches!(load(&manifest), Err(spars::Error::Model(_))));
+}
+
+#[test]
+#[ignore = "requires official export; mandatory acceptance test"]
 fn malformed_in_memory_inputs_are_rejected() {
     let mut corrupt = weights();
     let last = corrupt.len() - 1;

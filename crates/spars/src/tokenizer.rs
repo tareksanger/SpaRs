@@ -11,13 +11,19 @@ pub(crate) struct Tokenizer {
     rules: HashMap<String, Vec<Exception>>,
     matcher_patterns: HashMap<String, Vec<Vec<String>>>,
 }
-const CACHE_FORMAT: &str = "spars-tokenizer-cache-1";
+const CACHE_FORMAT: &str = "spars-tokenizer-cache-2";
 impl TokenizerConfig {
     fn cache_source(&self) -> String {
         let mut words: Vec<_> = self.rules.keys().map(String::as_str).collect();
         words.sort_unstable();
         let expressions = [&self.prefix, &self.suffix, &self.infix, &self.url];
-        let parts = [CACHE_FORMAT]
+        // Without a presence tag, the first rule can be mistaken for the optional pattern.
+        let token_match_presence = if self.token_match.is_some() {
+            "present"
+        } else {
+            "absent"
+        };
+        let parts = [CACHE_FORMAT, token_match_presence]
             .into_iter()
             .chain(expressions.map(String::as_str))
             .chain(self.token_match.as_deref())
