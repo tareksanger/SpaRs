@@ -693,6 +693,130 @@ Repetition is unchanged: `OneOrMore` and `ZeroOrMore` still produce every possib
 | `Some(Greedy::First)` | `"FIRST"` | `'FIRST'` | the earliest start first, then the longer match |
 | `Some(Greedy::Longest)` | `"LONGEST"` | `'LONGEST'` | the longest match first, then the earliest start |
 
+## See which pattern item matched each token
+
+A match gives only its start and end. When a pattern has optional or repeated items, the same part of the pattern can sit at a different place in each match. Alignments say, for every token of a match, which item of the pattern matched it, like calling a spaCy matcher as `matcher(doc, with_alignments=True)`. An item is identified by its zero-based position in the pattern's `tokens` list, a `PatternItemIndex`. In Rust, call `find_matches_with` with `TokenMatchOptions::alignments` set; in Node.js, pass `{ alignments: true }` to `findMatches`. This example finds prices with an optional `$` and an optional “dollars”, then uses the alignments to pick out the number in each one.
+
+::: code-group
+
+```rust
+use spars::{Greedy, Model, PatternItemIndex, Predicate, Repetition, TokenAttribute,
+    TokenConstraint, TokenIndex, TokenMatchOptions, TokenMatcher, TokenPattern,
+    TokenPatternItem, TokenRuleOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Load the model once. Here it splits the text into tokens and supplies the
+    // number words that `LikeNum` needs.
+    let nlp = Model::load("assets/en_core_web_md-3.8.0")?;
+
+    // One pattern item with one condition.
+    let item = |attribute, predicate, repetition| TokenPatternItem {
+        constraints: vec![TokenConstraint { attribute, predicate }],
+        repetition,
+    };
+    let text = |value: &str| Predicate::Equals { value: value.into() };
+
+    // The pattern's items are numbered from 0 in the order they are written:
+    // item 0 is an optional "$", item 1 the number, item 2 an optional "dollars".
+    let price = TokenPattern { tokens: vec![
+        item(TokenAttribute::Text, text("$"), Repetition::Optional),
+        item(TokenAttribute::LikeNum, Predicate::Flag { value: true }, Repetition::Once),
+        item(TokenAttribute::Lower, text("dollars"), Repetition::Optional),
+    ] };
+
+    // `LikeNum` needs the model's language data. `Longest` keeps "$5" rather than
+    // also reporting the "5" inside it.
+    let mut matcher = TokenMatcher::with_lexicon(nlp.lexicon());
+    let mut rule = TokenRuleOptions::default();
+    rule.greedy = Some(Greedy::Longest);
+    matcher.add_with("price", vec![price], rule)?;
+
+    // The tokens are: It(0) cost(1) $(2) 5(3) ,(4) not(5) 10(6) dollars(7) .(8)
+    let doc = nlp.process("It cost $5, not 10 dollars.")?;
+
+    // Ask for alignments in this search. Start from the defaults and set the field.
+    let mut options = TokenMatchOptions::default();
+    options.alignments = true;
+    let matches = matcher.find_matches_with(&doc, options)?;
+
+    // Each match lists one pattern item per token. "$5" is "$" (item 0) then the
+    // number (item 1); "10 dollars" is the number (item 1) then "dollars" (item 2).
+    let aligned: Vec<_> = matches.iter()
+        .map(|m| (m.start, m.end, m.alignments.clone())).collect();
+    assert_eq!(aligned, [
+        (TokenIndex(2), TokenIndex(4), Some(vec![PatternItemIndex(0), PatternItemIndex(1)])),
+        (TokenIndex(6), TokenIndex(8), Some(vec![PatternItemIndex(1), PatternItemIndex(2)])),
+    ]);
+
+    // The number is the token that item 1 matched. Its offset in the alignments is
+    // its offset from the start of the match.
+    let mut numbers = Vec::new();
+    for m in &matches {
+        let alignments = m.alignments.as_deref().unwrap_or_default();
+        if let Some(offset) = alignments.iter().position(|&i| i == PatternItemIndex(1)) {
+            let token = TokenIndex(m.start.0 + offset);
+            numbers.push(doc.span_text(token, TokenIndex(token.0 + 1))?);
+        }
+    }
+    assert_eq!(numbers, ["5", "10"]);
+    Ok(())
+}
+```
+
+```typescript
+import assert from 'node:assert/strict';
+import { loadModel, TokenMatcher } from '@spars/node';
+
+// Load the model once. Here it splits the text into tokens and supplies the
+// number words that `like_num` needs.
+const nlp = await loadModel('assets/en_core_web_md-3.8.0');
+
+// `like_num` needs the model's language data, so the matcher is built with the model.
+const matcher = new TokenMatcher(nlp);
+
+// The pattern's items are numbered from 0 in the order they are written:
+// item 0 is an optional "$", item 1 the number, item 2 an optional "dollars".
+// `LONGEST` keeps "$5" rather than also reporting the "5" inside it.
+matcher.add('price', [{ tokens: [
+  { constraints: [{ attribute: 'text', predicate: { kind: 'equals', value: '$' } }],
+    repetition: { kind: 'optional' } },
+  { constraints: [{ attribute: 'like_num', predicate: { kind: 'flag', value: true } }],
+    repetition: { kind: 'once' } },
+  { constraints: [{ attribute: 'lower', predicate: { kind: 'equals', value: 'dollars' } }],
+    repetition: { kind: 'optional' } },
+] }], { greedy: 'LONGEST' });
+
+// The tokens are: It(0) cost(1) $(2) 5(3) ,(4) not(5) 10(6) dollars(7) .(8)
+const doc = await nlp.processDocument('It cost $5, not 10 dollars.');
+
+// Ask for alignments in this search. With `alignments: true` the result type
+// guarantees every match has them.
+const matches = await matcher.findMatches(doc, { alignments: true });
+
+// Each match lists one pattern item per token. "$5" is "$" (item 0) then the
+// number (item 1); "10 dollars" is the number (item 1) then "dollars" (item 2).
+assert.deepEqual(
+  matches.map((match) => [match.start, match.end, match.alignments]),
+  [[2, 4, [0, 1]], [6, 8, [1, 2]]],
+);
+
+// The number is the token that item 1 matched. Its offset in the alignments is
+// its offset from the start of the match.
+const numbers = matches.map((match) =>
+  doc.token(match.start + match.alignments.findIndex((item) => item === 1)).text);
+assert.deepEqual(numbers, ['5', '10']);
+
+// Without the option, matches carry no `alignments` key.
+const [plain] = await matcher.findMatches(doc);
+assert.ok(plain && !('alignments' in plain));
+```
+
+:::
+
+“$5” is aligned `[0, 1]` and “10 dollars” `[1, 2]`, so the number is the first token of one match and the second of the other; the alignments find it in both without a second pattern.
+
+An alignment list has one entry per token of the match, `end - start` entries in all. An item that matches several tokens, such as `OneOrMore` or a `Range`, appears once for each of them, and an item that matched no token, such as an unused `Optional` or `ZeroOrMore`, does not appear; the other items keep their written positions. Entries never decrease, because a pattern is matched from left to right. A path is one way of assigning a match's tokens to pattern items, and a pattern with optional or repeated items can have several. When several paths produce the same `(rule, start, end)`, only one match is reported and it keeps the alignments of the path spaCy reports first: for `a* a* b` over “a a b”, the match covering all three tokens is aligned `[0, 0, 2]`, not `[0, 1, 2]` or `[1, 1, 2]`. Greedy rules keep the alignments of the matches they keep. A match names its rule but not which of the rule's patterns produced it, so for a rule with several patterns the indices refer to whichever pattern produced that span first, as in spaCy; give each pattern its own rule when you need to read its alignments. The option belongs to one search: `find_matches` (`findMatches` without options) returns the same matches with `alignments` set to `None` in Rust and without the key in Node.js. spaCy's `as_spans=True` ignores `with_alignments`; SpaRs has no span results yet, so that combination does not arise.
+
 ## Conditions and repetition
 
 All conditions on an item must match the same token. Empty conditions match any token. Token Matcher shares `TokenConstraint`, `TokenAttribute`, and `Predicate` with [DependencyMatcher](DEPENDENCY_MATCHER.md), including its morphology rules. Available attributes are `Text`, `Lower` (lowercase text), `Norm`, `Lemma`, `Pos`, `Tag`, `Dep`, `Morphology`, the seventeen lexical flags, and `Length`. Comparisons support equality, membership, exclusion, the set predicates subset, superset and intersection, true/false flags, and numeric comparisons, integer membership and integer set predicates for `Length`. Text equality is case-sensitive; to ignore capitalization in the document, use `Lower` with lowercase pattern values.
@@ -727,10 +851,12 @@ spaCy keeps requiring an annotation that an `Equals` condition compared even aft
 
 ## Scope and cost
 
-This API reports every match by default, overlapping ones included, and can keep only non-overlapping matches of a rule with greedy `FIRST` or `LONGEST` selection. Alignments, callbacks, regex and fuzzy predicates, custom extensions, token-level attributes such as `IS_SENT_START`, and span input are not exposed. It is a typed Rust API, not an importer for arbitrary spaCy pattern JSON. [PhraseMatcher](PHRASE_MATCHER.md) matches token phrases by text, lowercase, norm, annotations, lexical flags or length.
+This API reports every match by default, overlapping ones included, can keep only non-overlapping matches of a rule with greedy `FIRST` or `LONGEST` selection, and can report which pattern item matched each token. Callbacks, regex and fuzzy predicates, custom extensions, token-level attributes such as `IS_SENT_START`, and span input are not exposed. It is a typed Rust API, not an importer for arbitrary spaCy pattern JSON. [PhraseMatcher](PHRASE_MATCHER.md) matches token phrases by text, lowercase, norm, annotations, lexical flags or length.
 
 Patterns are limited to 4,096 expanded nodes to keep registration bounded. `OneOrMore` uses two nodes; a bounded range uses its maximum count, and an unbounded range uses its minimum plus one. Larger patterns return an error.
 
 spaCy's matcher tries every pattern at every token. SpaRs does not try a pattern at a token that cannot satisfy its first item, when that item consumes exactly one token (`Once`, `OneOrMore`, or a `Range` with a minimum of at least one) and has an `Equals`, `In`, `IsSubset` or `Intersects` condition, or an `IsSuperset` condition with one value, on `Text`, `Lower` or `Norm`. Items with an exact zero count are ignored when finding the first item. Other patterns, such as those starting with `Optional`, `ZeroOrMore`, `Negated` or a `Range` from zero, or whose first item has only `NotIn`, annotation, lexical flag or `Length` conditions, are tried at every token, so their matching time grows with the document length multiplied by the number of such patterns. Results, their order and error reporting are the same as trying every pattern at every token; missing annotations are still reported for every registered condition. `add` and `remove` keep the value lookup up to date. `remove` renumbers every remaining pattern, so its cost grows with the number of registered patterns and of distinct values in their first items.
 
 Broad repetition can produce a quadratic number of spans. Several optional items can also reach the same state by different paths. Prefer specific conditions and bounded repetition when they express the intended pattern. Performance measurements must include both the input length and the number of returned matches. Lexical flags are computed once per call for each token, and only for the flags that registered patterns use; spaCy instead stores them on each vocabulary entry, so repeated calls in SpaRs repeat this work.
+
+A search that does not ask for alignments does no extra work: it runs a separate compiled copy of the search that records nothing, and each Rust match carries only an empty `alignments` field. A search that asks for them gives each match its own list and remembers the path of every unfinished match. A path holds one entry per pattern item it has used, not per token, so a `ZeroOrMore` item running over thousands of tokens costs one entry, and entries that no unfinished match can still reach are freed in batches during the search. The search's alignment memory therefore stays within a small multiple of the number of unfinished matches times the number of pattern items; the returned lists add one entry per matched token. spaCy instead copies into every unfinished match a list with at least one entry per token, so its memory for any token repeated zero or more times followed by a word the document does not contain (`[{"OP": "*"}, {"ORTH": "absent"}]`) grows with the square of the document length. The extra time grows with the number of matches and with how often unfinished matches move from one pattern item to the next; the numbers are in the [performance guide](PERFORMANCE.md#alignments).
