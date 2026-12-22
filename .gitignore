@@ -4,7 +4,7 @@
 /reference/upstream/
 __pycache__/
 /consumer/target/
-/tools/node_modules/
+/tools/node_modules
 /reports/
 .DS_Store
 .env
@@ -14,7 +14,7 @@ __pycache__/
 # Legacy build caches from the former standalone projects.
 /installer/target/
 /bindings/node/target/
-/bindings/node/node_modules/
+/bindings/node/node_modules
 /bindings/node/*.node
 /bindings/node/index.js
 /bindings/node/index.d.ts
