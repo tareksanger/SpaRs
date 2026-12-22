@@ -1,4 +1,4 @@
-use crate::config::{Exception, TokenizerConfig};
+use crate::config::{Exception, TokenizerCache, TokenizerConfig};
 use crate::{ByteOffset, CodePointOffset, Doc, Model, Result, Token};
 use fancy_regex::Regex;
 use std::collections::HashMap;
@@ -6,19 +6,40 @@ pub(crate) struct Tokenizer {
     prefix: Regex,
     suffix: Regex,
     infix: Regex,
+    token_match: Option<Regex>,
     url: std::sync::Arc<Regex>,
     rules: HashMap<String, Vec<Exception>>,
     matcher_patterns: HashMap<String, Vec<Vec<String>>>,
 }
+const CACHE_FORMAT: &str = "spars-tokenizer-cache-1";
+impl TokenizerConfig {
+    fn cache_source(&self) -> String {
+        let mut words: Vec<_> = self.rules.keys().map(String::as_str).collect();
+        words.sort_unstable();
+        let expressions = [&self.prefix, &self.suffix, &self.infix, &self.url];
+        let parts = [CACHE_FORMAT]
+            .into_iter()
+            .chain(expressions.map(String::as_str))
+            .chain(self.token_match.as_deref())
+            .chain(words);
+        crate::hash::sha256(parts.flat_map(|part| {
+            let length = (part.len() as u64).to_le_bytes();
+            [length.to_vec(), part.as_bytes().to_vec()]
+        }))
+    }
+}
 impl Tokenizer {
+    pub(crate) fn cache(&self, source: &TokenizerConfig) -> TokenizerCache {
+        TokenizerCache {
+            source_sha256: source.cache_source(),
+            patterns: self.matcher_patterns.clone(),
+        }
+    }
     /// The compiled URL pattern, shared with the model's lexicon for `LIKE_URL`.
     pub(crate) fn url(&self) -> std::sync::Arc<Regex> {
         std::sync::Arc::clone(&self.url)
     }
-    pub fn new(v: &TokenizerConfig) -> Result<Self> {
-        if v.token_match.is_some() {
-            return Err(crate::Error::Unsupported("token_match".into()));
-        }
+    pub fn new(v: &mut TokenizerConfig) -> Result<Self> {
         if v.faster_heuristics == Some(false) {
             return Err(crate::Error::Unsupported(
                 "tokenizer faster_heuristics must be true".into(),
@@ -32,10 +53,30 @@ impl Tokenizer {
             prefix,
             suffix,
             infix,
+            token_match: v.token_match.as_deref().map(Regex::new).transpose()?,
             matcher_patterns: HashMap::new(),
             url: std::sync::Arc::new(Regex::new(&v.url)?),
             rules,
         };
+        if let Some(cache) = v.cache.take() {
+            if cache.source_sha256 != v.cache_source() {
+                return Err(crate::Error::Model(
+                    "tokenizer cache was built from a different tokenizer".into(),
+                ));
+            }
+            if cache
+                .patterns
+                .values()
+                .flatten()
+                .any(|pattern| pattern.is_empty())
+            {
+                return Err(crate::Error::Model(
+                    "empty pattern in the tokenizer cache".into(),
+                ));
+            }
+            tokenizer.matcher_patterns = cache.patterns;
+            return Ok(tokenizer);
+        }
         // spaCy builds phrase patterns with exception handling disabled.
         // Matching the same text with different token boundaries is insufficient.
         for word in tokenizer.rules.keys() {
@@ -67,6 +108,12 @@ impl Tokenizer {
             }
         }
         Ok(tokenizer)
+    }
+    fn keeps_whole(&self, text: &str) -> Result<bool> {
+        Ok(match &self.token_match {
+            Some(pattern) => pattern.find(text)?.is_some_and(|m| m.start() == 0),
+            None => false,
+        })
     }
     fn split_whitespace(
         &self,
@@ -102,6 +149,9 @@ impl Tokenizer {
         let mut suffixes = vec![];
         while start < end && !(with_special_cases && self.rules.contains_key(&s[start..end])) {
             let text = &s[start..end];
+            if self.keeps_whole(text)? {
+                break;
+            }
             let p = self.prefix.find(text)?.map_or(0, |m| m.end() - m.start());
             if p > 0 && with_special_cases && self.rules.contains_key(&text[p..]) {
                 out.push((offset + start, offset + start + p, None));
@@ -138,7 +188,7 @@ impl Tokenizer {
                     out.push((at, at + len, t.norm.clone()));
                     at += len;
                 }
-            } else if self.url.is_match(text)? {
+            } else if self.keeps_whole(text)? || self.url.is_match(text)? {
                 out.push((offset + start, offset + end, None))
             } else {
                 let mut at = 0;
@@ -275,3 +325,5 @@ impl Tokenizer {
         }
     }
 }
+#[cfg(test)]
+mod tests;
