@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.3](https://github.com/tareksanger/SpaRs/compare/v0.4.2...v0.4.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump rustls from 0.23.45 to 0.23.46 ([#145](https://github.com/tareksanger/SpaRs/issues/145)) ([202121e](https://github.com/tareksanger/SpaRs/commit/202121ebe89e1a2adc46b609e2b79b2fda45a2ec))
+* **deps:** override vite and minimatch in development tools ([#146](https://github.com/tareksanger/SpaRs/issues/146)) ([db64eb7](https://github.com/tareksanger/SpaRs/commit/db64eb7953af8caa841140b7fafd9ee71ff2e03f))
+* distinguish token_match from tokenizer rules when validating caches ([#174](https://github.com/tareksanger/SpaRs/issues/174)) ([2278123](https://github.com/tareksanger/SpaRs/commit/22781232875d59337911c331a01313a707de35ff))
+* honor token_match and match spaCy's non-projective arcs ([#172](https://github.com/tareksanger/SpaRs/issues/172)) ([8fb5078](https://github.com/tareksanger/SpaRs/commit/8fb5078ee0e233747882018d138b303575a0067a))
+
+
+### Performance Improvements
+
+* **models:** load models from memory and build for wasm32 ([#153](https://github.com/tareksanger/SpaRs/issues/153)) ([d37f07d](https://github.com/tareksanger/SpaRs/commit/d37f07d7e7bae9f4cdc966fb5424b476c24788dd))
+
 ## [0.4.2](https://github.com/tareksanger/SpaRs/compare/v0.4.1...v0.4.2) (2026-11-13)
 
 
